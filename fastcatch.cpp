@@ -1,6 +1,3 @@
-### Updated `fastcatch.cpp` (English UI/logs + `2026.12.1`)
-
-```cpp
 // FastCatch — fast live view and video stream recorder (Linux, SDL2 + SVBCameraSDK)
 // Foundation for meteor detection and clip/sequence capture.
 //
@@ -392,7 +389,18 @@ static std::string sanitize_token(const std::string& s) {
     return out.empty() ? "CAM" : out;
 }
 
-static std::string make_base_filename(const std::string& model_raw, const std::string& sn_raw) {
+static std::string sanitize_prefix(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '_' || c == '-') out.push_back((char)c);
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return out;
+}
+
+static std::string make_base_filename(const std::string& model_raw, const std::string& sn_raw,
+                                      const std::string& prefix_raw) {
     std::string model = sanitize_token(model_raw);
     std::string sn_clean = sanitize_token(sn_raw);
     std::string sn_tail = sn_clean.size() > 6 ? sn_clean.substr(sn_clean.size() - 6) : sn_clean;
@@ -417,7 +425,12 @@ static std::string make_base_filename(const std::string& model_raw, const std::s
                   std::clamp(tm_local.tm_sec, 0, 99),
                   msec);
 
-    return model + "-" + sn_tail + "-" + ts;
+    std::string base = model + "-" + sn_tail + "-" + ts;
+    std::string prefix = sanitize_prefix(prefix_raw);
+    if (!prefix.empty()) {
+        return prefix + "-" + base;
+    }
+    return base;
 }
 
 // ============================================================================
@@ -450,6 +463,7 @@ struct CameraConfig {
     long target_frames = 100;
     double target_seconds = 10.0;
     std::string out_dir = "./camera-images";
+    std::string file_prefix;
     double focal_mm = 1200.0;
     double pixel_size_um = 2.9;
     bool show_crosshair = false;
@@ -486,6 +500,7 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
             else if (k == "target_frames")  cfg.target_frames = std::max<long>(1, std::stol(v));
             else if (k == "target_seconds") cfg.target_seconds = std::max(0.1, std::stod(v));
             else if (k == "out_dir")        { if (!v.empty()) cfg.out_dir = v; }
+            else if (k == "file_prefix")    cfg.file_prefix = v;
             else if (k == "focal_mm")       cfg.focal_mm = std::max(0.0, std::stod(v));
             else if (k == "pixel_size_um")  cfg.pixel_size_um = std::max(0.0, std::stod(v));
             else if (k == "show_crosshair") cfg.show_crosshair = (v == "1" || v == "true");
@@ -521,6 +536,7 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "target_frames=" << cfg.target_frames << "\n"
             << "target_seconds=" << cfg.target_seconds << "\n"
             << "out_dir=" << cfg.out_dir << "\n"
+            << "file_prefix=" << cfg.file_prefix << "\n"
             << "focal_mm=" << cfg.focal_mm << "\n"
             << "pixel_size_um=" << cfg.pixel_size_um << "\n"
             << "show_crosshair=" << (cfg.show_crosshair ? 1 : 0) << "\n"
@@ -1001,6 +1017,7 @@ struct Shared {
 
     std::mutex cfg_m;
     std::string out_dir = "./camera-images";
+    std::string file_prefix;
     std::string status_msg = "Ready";
     double focal_mm = 1200.0;
     double pixel_size_um = 2.9;
@@ -1255,9 +1272,11 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         bool want_rec = S.rec_active.load();
         if (want_rec && !rec_was_active) {
             std::string dir_str;
+            std::string prefix_str;
             {
                 std::lock_guard<std::mutex> lk(S.cfg_m);
                 dir_str = S.out_dir;
+                prefix_str = S.file_prefix;
                 meta.focal_mm = S.focal_mm;
                 meta.pixel_size_um = S.pixel_size_um;
             }
@@ -1302,7 +1321,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 j.bayer = dev.bayer;
                 j.model_name = dev.model_name;
                 j.dir_path = dir_path;
-                j.base_name = make_base_filename(dev.model_name, dev.serial_number);
+                j.base_name = make_base_filename(dev.model_name, dev.serial_number, prefix_str);
                 push_writer_job(std::move(j));
                 ser_session_open = true;
             } else {
@@ -1354,9 +1373,11 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 int fmt = S.rec_format.load();
                 int fq = S.fpack_q.load();
                 std::string dir_str;
+                std::string prefix_str;
                 {
                     std::lock_guard<std::mutex> lk(S.cfg_m);
                     dir_str = S.out_dir;
+                    prefix_str = S.file_prefix;
                     meta.focal_mm = S.focal_mm;
                     meta.pixel_size_um = S.pixel_size_um;
                 }
@@ -1375,7 +1396,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 j.meta = meta;
                 j.model_name = dev.model_name;
                 j.dir_path = fs::path(dir_str.empty() ? "./camera-images" : dir_str);
-                j.base_name = make_base_filename(dev.model_name, dev.serial_number);
+                j.base_name = make_base_filename(dev.model_name, dev.serial_number, prefix_str);
                 j.data.assign(buf.begin(), buf.begin() + (ptrdiff_t)sz);
 
                 if (push_writer_job(std::move(j))) {
@@ -1777,7 +1798,6 @@ static void draw_sensor_center_crosshair(SDL_Renderer* ren, const SDL_Rect& full
 
     SDL_RenderSetClipRect(ren, &clip_rect);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    // Subtle 1 px dark-yellow reticle across the full sensor center
     SDL_SetRenderDrawColor(ren, 140, 120, 18, 170);
 
     const int cx = full_rect.x + full_rect.w / 2;
@@ -1876,6 +1896,7 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
         "  Left / Right     Step Exposure by current unit",
         "  RAW Hi / Lo      Switch bit depth",
         "  FITS/FIT.FZ/SER  Format and fpack q (Loss/q16/q8/q4)",
+        "  Prefix           Optional filename prefix (e.g. part1)",
         "  Start / Stop     Async recording with queue monitor",
         "",
         "Keys & Config:",
@@ -2130,6 +2151,7 @@ int main() {
     S.target_frames.store(cfg.target_frames);
     S.target_seconds.store(cfg.target_seconds);
     S.out_dir = cfg.out_dir;
+    S.file_prefix = cfg.file_prefix;
     S.focal_mm = cfg.focal_mm;
     S.pixel_size_um = cfg.pixel_size_um;
     S.writer_queue_cap.store(compute_queue_capacity((size_t)cur_w * cur_h * type_bytes_per_pixel(init_type)));
@@ -2195,7 +2217,6 @@ int main() {
     auto t_title = std::chrono::steady_clock::now();
     uint64_t shown = 0, last_shown = 0;
 
-    // zoom and pan_x/pan_y ALWAYS refer to the full sensor (MAX_W x MAX_H)
     double zoom = std::clamp(cfg.zoom, 0.25, 8.0);
     double pan_x = cfg.pan_x, pan_y = cfg.pan_y;
     bool panning = false;
@@ -2231,6 +2252,7 @@ int main() {
     TextBox tb_gain{ {0, 0, 105, 24}, std::to_string(init_gain), false };
 
     TextBox tb_dir{ {0, 0, 276, 22}, S.out_dir, false };
+    TextBox tb_prefix{ {0, 0, 276, 22}, S.file_prefix, false };
     char focal_init[32], pixel_init[32], limit_init[32];
     std::snprintf(focal_init, sizeof(focal_init), "%.1f", S.focal_mm);
     std::snprintf(pixel_init, sizeof(pixel_init), "%.2f", S.pixel_size_um);
@@ -2252,6 +2274,7 @@ int main() {
     SDL_Rect btn_start{}, btn_stop{};
     SDL_Rect btn_crosshair{};
     SDL_Rect btn_prev_l{}, btn_prev_s{}, btn_prev_a{};
+    int prev_label_x = 0;
     int prev_label_y = 0;
     SDL_Rect btn_help{};
     SDL_Rect btn_exit{};
@@ -2269,6 +2292,7 @@ int main() {
         {
             std::lock_guard<std::mutex> lk(S.cfg_m);
             out_cfg.out_dir = S.out_dir;
+            out_cfg.file_prefix = S.file_prefix;
             out_cfg.focal_mm = S.focal_mm;
             out_cfg.pixel_size_um = S.pixel_size_um;
             out_cfg.roi_x = S.active_roi.x;
@@ -2313,7 +2337,6 @@ int main() {
         return SDL_Rect{ x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0) };
     };
 
-    // zoom and pan_x/pan_y NEVER change on ROI updates
     auto apply_roi = [&](const RoiRect& next_roi, bool persist = true) {
         {
             std::lock_guard<std::mutex> lk(S.cfg_m);
@@ -2380,55 +2403,72 @@ int main() {
     };
 
     auto commit_textbox = [&](TextBox& tb) {
-        if (tb.text.empty()) return;
         if (&tb == &tb_exp) {
-            try {
-                long units = std::stol(tb.text);
-                apply_exposure(range_units_to_exp_us(units, cur_exp_range, dev.exp_caps), false);
-            } catch (...) {}
+            if (!tb.text.empty()) {
+                try {
+                    long units = std::stol(tb.text);
+                    apply_exposure(range_units_to_exp_us(units, cur_exp_range, dev.exp_caps), false);
+                } catch (...) {}
+            }
             tb.text = std::to_string(exp_us_to_range_units(S.exposure_us.load(), cur_exp_range, dev.exp_caps));
         } else if (&tb == &tb_gain) {
-            try { apply_gain(std::stol(tb.text)); } catch (...) {}
+            if (!tb.text.empty()) {
+                try { apply_gain(std::stol(tb.text)); } catch (...) {}
+            }
             tb.text = std::to_string(S.gain.load());
         } else if (&tb == &tb_dir) {
             std::lock_guard<std::mutex> lk(S.cfg_m);
             S.out_dir = tb.text;
             S.free_space_gb.store(query_free_space_gb(S.out_dir));
+        } else if (&tb == &tb_prefix) {
+            std::string clean = sanitize_prefix(tb.text);
+            tb.text = clean;
+            std::lock_guard<std::mutex> lk(S.cfg_m);
+            S.file_prefix = clean;
         } else if (&tb == &tb_focal) {
-            try {
-                double f = std::max(0.0, std::stod(tb.text));
-                std::lock_guard<std::mutex> lk(S.cfg_m);
-                S.focal_mm = f;
-            } catch (...) {}
+            if (!tb.text.empty()) {
+                try {
+                    double f = std::max(0.0, std::stod(tb.text));
+                    std::lock_guard<std::mutex> lk(S.cfg_m);
+                    S.focal_mm = f;
+                } catch (...) {}
+            }
         } else if (&tb == &tb_pixel) {
-            try {
-                double p = std::max(0.0, std::stod(tb.text));
-                std::lock_guard<std::mutex> lk(S.cfg_m);
-                S.pixel_size_um = p;
-            } catch (...) {}
+            if (!tb.text.empty()) {
+                try {
+                    double p = std::max(0.0, std::stod(tb.text));
+                    std::lock_guard<std::mutex> lk(S.cfg_m);
+                    S.pixel_size_um = p;
+                } catch (...) {}
+            }
         } else if (&tb == &tb_limit) {
             if (S.stop_mode.load() == STOP_FRAMES) {
-                try {
-                    long f = std::max<long>(1, std::stol(tb.text));
-                    S.target_frames.store(f);
-                    tb.text = std::to_string(f);
-                } catch (...) {}
+                if (!tb.text.empty()) {
+                    try {
+                        long f = std::max<long>(1, std::stol(tb.text));
+                        S.target_frames.store(f);
+                        tb.text = std::to_string(f);
+                    } catch (...) {}
+                }
             } else {
-                try {
-                    double sec = std::max(0.1, std::stod(tb.text));
-                    S.target_seconds.store(sec);
-                } catch (...) {}
+                if (!tb.text.empty()) {
+                    try {
+                        double sec = std::max(0.1, std::stod(tb.text));
+                        S.target_seconds.store(sec);
+                    } catch (...) {}
+                }
             }
         }
     };
 
     auto clear_focus = [&]() {
-        if (tb_exp.active)   { tb_exp.active = false; commit_textbox(tb_exp); }
-        if (tb_gain.active)  { tb_gain.active = false; commit_textbox(tb_gain); }
-        if (tb_dir.active)   { tb_dir.active = false; commit_textbox(tb_dir); }
-        if (tb_focal.active) { tb_focal.active = false; commit_textbox(tb_focal); }
-        if (tb_pixel.active) { tb_pixel.active = false; commit_textbox(tb_pixel); }
-        if (tb_limit.active) { tb_limit.active = false; commit_textbox(tb_limit); }
+        if (tb_exp.active)    { tb_exp.active = false; commit_textbox(tb_exp); }
+        if (tb_gain.active)   { tb_gain.active = false; commit_textbox(tb_gain); }
+        if (tb_dir.active)    { tb_dir.active = false; commit_textbox(tb_dir); }
+        if (tb_prefix.active) { tb_prefix.active = false; commit_textbox(tb_prefix); }
+        if (tb_focal.active)  { tb_focal.active = false; commit_textbox(tb_focal); }
+        if (tb_pixel.active)  { tb_pixel.active = false; commit_textbox(tb_pixel); }
+        if (tb_limit.active)  { tb_limit.active = false; commit_textbox(tb_limit); }
         SDL_StopTextInput();
     };
 
@@ -2439,7 +2479,7 @@ int main() {
     };
 
     auto any_textbox_active = [&]() {
-        return tb_exp.active || tb_gain.active || tb_dir.active ||
+        return tb_exp.active || tb_gain.active || tb_dir.active || tb_prefix.active ||
                tb_focal.active || tb_pixel.active || tb_limit.active;
     };
 
@@ -2459,7 +2499,10 @@ int main() {
         btn_prev_l = { px + 296 - prev_block_w,                    prev_y, sq, sq };
         btn_prev_s = { px + 296 - prev_block_w + sq + sq_gap,        prev_y, sq, sq };
         btn_prev_a = { px + 296 - prev_block_w + (sq + sq_gap) * 2,  prev_y, sq, sq };
-        y += 44;
+        const char* prev_lbl = "Preview type";
+        int prev_lbl_w = (int)std::strlen(prev_lbl) * (FONT10X16_W + 1);
+        prev_label_x = std::max(px + 2, btn_prev_a.x + sq - prev_lbl_w);
+        y += 42;
 
         y += 18;
         const int gap = 4;
@@ -2467,35 +2510,35 @@ int main() {
         btn_exp_range[0] = { px,                  y, w3, 22 };
         btn_exp_range[1] = { px + w3 + gap,       y, w3, 22 };
         btn_exp_range[2] = { px + (w3 + gap) * 2, y, 296 - (w3 + gap) * 2, 22 };
-        y += 26;
+        y += 25;
         const int w2 = (296 - gap) / 2;
         btn_exp_range[3] = { px,            y, w2, 22 };
         btn_exp_range[4] = { px + w2 + gap, y, 296 - (w2 + gap), 22 };
-        y += 26;
+        y += 25;
 
         sl_exp.track = { px,       y, 185, 22 };
         tb_exp.rect  = { px + 191, y, 105, 22 };
-        y += 32;
+        y += 30;
 
         y += 18;
         sl_gain.track = { px,       y, 185, 22 };
         tb_gain.rect  = { px + 191, y, 105, 22 };
-        y += 34;
+        y += 32;
 
         y += 18;
         btn_hi = { px,       y, 144, 26 };
         btn_lo = { px + 152, y, 144, 26 };
-        y += 40;
+        y += 36;
 
         int box_x = px;
         int box_w = 296;
         int box_top = y;
-        int iy = box_top + 38;
+        int iy = box_top + 36;
 
-        btn_fits = { box_x + 10,  iy, 88, 26 };
-        btn_fz   = { box_x + 104, iy, 88, 26 };
-        btn_ser  = { box_x + 198, iy, 88, 26 };
-        iy += 32;
+        btn_fits = { box_x + 10,  iy, 88, 25 };
+        btn_fz   = { box_x + 104, iy, 88, 25 };
+        btn_ser  = { box_x + 198, iy, 88, 25 };
+        iy += 30;
 
         const int q_gap = 4;
         const int q_w = (276 - q_gap * 3) / 4;
@@ -2503,32 +2546,35 @@ int main() {
         btn_q_16   = { box_x + 10 + (q_w + q_gap),     iy, q_w, 22 };
         btn_q_8    = { box_x + 10 + (q_w + q_gap) * 2, iy, q_w, 22 };
         btn_q_4    = { box_x + 10 + (q_w + q_gap) * 3, iy, 276 - (q_w + q_gap) * 3, 22 };
-        iy += 42;
+        iy += 40;
 
         tb_dir.rect = { box_x + 10, iy, box_w - 20, 22 };
-        iy += 46;
+        iy += 42;
+
+        tb_prefix.rect = { box_x + 10, iy, box_w - 20, 22 };
+        iy += 42;
 
         tb_focal.rect = { box_x + 10,        iy, 134, 22 };
         tb_pixel.rect = { box_x + 152,       iy, 134, 22 };
-        iy += 48;
+        iy += 44;
 
         btn_stop_frames = { box_x + 10,  iy, 72,  24 };
         btn_stop_sec    = { box_x + 86,  iy, 68,  24 };
         tb_limit.rect   = { box_x + 160, iy, 126, 24 };
-        iy += 34;
+        iy += 32;
 
-        btn_start = { box_x + 10,  iy, 134, 30 };
-        btn_stop  = { box_x + 152, iy, 134, 30 };
-        iy += 40;
+        btn_start = { box_x + 10,  iy, 134, 29 };
+        btn_stop  = { box_x + 152, iy, 134, 29 };
+        iy += 37;
 
         rec_box = { box_x, box_top, box_w, iy - box_top };
 
         const int exit_sz = 52;
-        int exit_y = std::max(rec_box.y + rec_box.h + 115, win_h - exit_sz - 28);
+        int exit_y = std::max(rec_box.y + rec_box.h + 106, win_h - exit_sz - 24);
         btn_exit = { win_w - PANEL_W / 2 - exit_sz / 2, exit_y, exit_sz, exit_sz };
 
         const int help_h = 28;
-        int info_end_y = rec_box.y + rec_box.h + 68;
+        int info_end_y = rec_box.y + rec_box.h + 66;
         int help_y = std::max(info_end_y, (info_end_y + btn_exit.y - help_h) / 2);
         btn_help = { px, help_y, 296, help_h };
     };
@@ -2558,14 +2604,6 @@ int main() {
     std::snprintf(hi_label, sizeof(hi_label), "%s (Hi)", type_name(dev.high_raw_type));
     std::snprintf(lo_label, sizeof(lo_label), "%s (Lo)", type_name(dev.low_raw_type));
 
-    auto preview_mode_label = [&](PreviewMode m) -> const char* {
-        switch (m) {
-            case PREV_STRETCH:  return "Stretch";
-            case PREV_AUTO_STF: return "AutoSTF";
-            default:            return "Linear";
-        }
-    };
-
     bool run = true;
     while (run) {
         int win_w = 1280 + PANEL_W, win_h = 800;
@@ -2587,16 +2625,19 @@ int main() {
             }
 
             if (e.type == SDL_TEXTINPUT && any_textbox_active()) {
-                TextBox* act = tb_exp.active   ? &tb_exp
-                             : tb_gain.active  ? &tb_gain
-                             : tb_dir.active   ? &tb_dir
-                             : tb_focal.active ? &tb_focal
-                             : tb_pixel.active ? &tb_pixel
-                                               : &tb_limit;
+                TextBox* act = tb_exp.active    ? &tb_exp
+                             : tb_gain.active   ? &tb_gain
+                             : tb_dir.active    ? &tb_dir
+                             : tb_prefix.active ? &tb_prefix
+                             : tb_focal.active  ? &tb_focal
+                             : tb_pixel.active  ? &tb_pixel
+                                                : &tb_limit;
                 for (const char* p = e.text.text; *p; ++p) {
                     unsigned char ch = (unsigned char)*p;
                     if (act == &tb_exp || act == &tb_gain) {
                         if (std::isdigit(ch)) act->text.push_back((char)ch);
+                    } else if (act == &tb_prefix) {
+                        if (std::isalnum(ch) || ch == '_' || ch == '-') act->text.push_back((char)ch);
                     } else if (act == &tb_focal || act == &tb_pixel) {
                         if (std::isdigit(ch) || ch == '.') act->text.push_back((char)ch);
                     } else if (act == &tb_limit) {
@@ -2607,7 +2648,6 @@ int main() {
                 }
             }
 
-            // Zoom ALWAYS refers to the full sensor (max: 4x full, 8x in ROI)
             if (e.type == SDL_MOUSEWHEEL) {
                 int mx = 0, my = 0;
                 SDL_GetMouseState(&mx, &my);
@@ -2651,12 +2691,13 @@ int main() {
                 }
 
                 if (e.button.button == SDL_BUTTON_LEFT) {
-                    if (point_in(mx, my, tb_exp.rect))   { focus_textbox(tb_exp); continue; }
-                    if (point_in(mx, my, tb_gain.rect))  { focus_textbox(tb_gain); continue; }
-                    if (point_in(mx, my, tb_dir.rect))   { focus_textbox(tb_dir); continue; }
-                    if (point_in(mx, my, tb_focal.rect)) { focus_textbox(tb_focal); continue; }
-                    if (point_in(mx, my, tb_pixel.rect)) { focus_textbox(tb_pixel); continue; }
-                    if (point_in(mx, my, tb_limit.rect)) { focus_textbox(tb_limit); continue; }
+                    if (point_in(mx, my, tb_exp.rect))    { focus_textbox(tb_exp); continue; }
+                    if (point_in(mx, my, tb_gain.rect))   { focus_textbox(tb_gain); continue; }
+                    if (point_in(mx, my, tb_dir.rect))    { focus_textbox(tb_dir); continue; }
+                    if (point_in(mx, my, tb_prefix.rect)) { focus_textbox(tb_prefix); continue; }
+                    if (point_in(mx, my, tb_focal.rect))  { focus_textbox(tb_focal); continue; }
+                    if (point_in(mx, my, tb_pixel.rect))  { focus_textbox(tb_pixel); continue; }
+                    if (point_in(mx, my, tb_limit.rect))  { focus_textbox(tb_limit); continue; }
                     clear_focus();
 
                     if (point_in(mx, my, btn_help)) {
@@ -2744,9 +2785,12 @@ int main() {
                         std::snprintf(buf_s, sizeof(buf_s), "%.1f", S.target_seconds.load());
                         tb_limit.text = buf_s;
                     } else if (point_in(mx, my, btn_start)) {
+                        std::string clean_prefix = sanitize_prefix(tb_prefix.text);
+                        tb_prefix.text = clean_prefix;
                         {
                             std::lock_guard<std::mutex> lk(S.cfg_m);
                             if (!tb_dir.text.empty()) S.out_dir = tb_dir.text;
+                            S.file_prefix = clean_prefix;
                             if (!tb_focal.text.empty()) {
                                 try { S.focal_mm = std::max(0.0, std::stod(tb_focal.text)); } catch (...) {}
                             }
@@ -2865,17 +2909,22 @@ int main() {
 
             if (e.type == SDL_KEYDOWN) {
                 if (any_textbox_active()) {
-                    TextBox* act = tb_exp.active   ? &tb_exp
-                                 : tb_gain.active  ? &tb_gain
-                                 : tb_dir.active   ? &tb_dir
-                                 : tb_focal.active ? &tb_focal
-                                 : tb_pixel.active ? &tb_pixel
-                                                   : &tb_limit;
+                    TextBox* act = tb_exp.active    ? &tb_exp
+                                 : tb_gain.active   ? &tb_gain
+                                 : tb_dir.active    ? &tb_dir
+                                 : tb_prefix.active ? &tb_prefix
+                                 : tb_focal.active  ? &tb_focal
+                                 : tb_pixel.active  ? &tb_pixel
+                                                    : &tb_limit;
                     if (e.key.keysym.sym == SDLK_RETURN || e.key.keysym.sym == SDLK_KP_ENTER) clear_focus();
                     else if (e.key.keysym.sym == SDLK_ESCAPE) {
                         act->active = false; SDL_StopTextInput();
                         if (act == &tb_exp) refresh_exp_textbox(S.exposure_us.load());
                         if (act == &tb_gain) tb_gain.text = std::to_string(S.gain.load());
+                        if (act == &tb_prefix) {
+                            std::lock_guard<std::mutex> lk(S.cfg_m);
+                            tb_prefix.text = S.file_prefix;
+                        }
                     } else if (e.key.keysym.sym == SDLK_BACKSPACE && !act->text.empty()) act->text.pop_back();
                 } else {
                     bool shift = (SDL_GetModState() & KMOD_SHIFT) != 0;
@@ -3048,7 +3097,7 @@ int main() {
         int px = view_w + 12;
 
         draw_button(ren, btn_crosshair, "Crosshair", show_crosshair, {175, 135, 20, 255});
-        draw_text(ren, btn_prev_l.x, prev_label_y, "Preview type", {190, 205, 220, 255});
+        draw_text(ren, prev_label_x, prev_label_y, "Preview type", {190, 205, 220, 255});
         draw_button(ren, btn_prev_l, "L", preview_mode == PREV_LINEAR,   {65, 115, 185, 255});
         draw_button(ren, btn_prev_s, "S", preview_mode == PREV_STRETCH,  {135, 95, 195, 255});
         draw_button(ren, btn_prev_a, "A", preview_mode == PREV_AUTO_STF, {55, 145, 110, 255});
@@ -3102,6 +3151,9 @@ int main() {
         int free_x = tb_dir.rect.x + tb_dir.rect.w - (int)std::strlen(free_lbl) * (FONT10X16_W + 1);
         draw_text(ren, free_x, tb_dir.rect.y - 17, free_lbl, free_col);
         tb_dir.draw(ren);
+
+        draw_text(ren, tb_prefix.rect.x, tb_prefix.rect.y - 17, "Prefix:");
+        tb_prefix.draw(ren);
 
         draw_text(ren, tb_focal.rect.x, tb_focal.rect.y - 17, "Focal (mm):");
         draw_text(ren, tb_pixel.rect.x, tb_pixel.rect.y - 17, "Pixel (um):");
@@ -3182,10 +3234,9 @@ int main() {
 
             char title[420];
             std::snprintf(title, sizeof title,
-                          "FastCatch %s | %s | %s | %s | %s | %dx%d | gain %ld | exp %.1f ms | cam %.1f fps (max %.1f fps) | disp %.1f fps | "
+                          "FastCatch %s | %s | %dx%d | gain %ld | exp %.1f ms | cam %.1f fps (max %.1f fps) | disp %.1f fps | "
                           "zoom %.2fx | mean %u max %u | %s",
-                          FASTCATCH_VERSION, dev.model_name.c_str(), dev.is_color ? "COLOR" : "MONO",
-                          type_name(S.want_type.load()), preview_mode_label(preview_mode),
+                          FASTCATCH_VERSION, dev.model_name.c_str(),
                           cur_w, cur_h, S.gain.load(), exp_now / 1000.0,
                           cam_fps, max_fps, (shown - last_shown) / dt, zoom, mean, mx, px_info);
             SDL_SetWindowTitle(win, title);
