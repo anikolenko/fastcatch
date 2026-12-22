@@ -57,6 +57,10 @@ struct CameraDeviceInfo {
     int roi_step_h = 2;
     Caps gain_caps;
     Caps exp_caps;
+    Caps wb_r_caps;
+    Caps wb_g_caps;
+    Caps wb_b_caps;
+    bool supports_auto_wb = false;
 };
 
 class ICameraBackend {
@@ -68,6 +72,16 @@ public:
     virtual void stop_capture() = 0;
     virtual bool set_exposure(long exp_us, int& err_code) = 0;
     virtual bool set_gain(long gain, int& err_code) = 0;
+    virtual bool set_wb_channels(long r, long g, long b, int& err_code) {
+        (void)r; (void)g; (void)b;
+        err_code = 0;
+        return false;
+    }
+    virtual bool set_auto_wb(bool enabled, int& err_code) {
+        (void)enabled;
+        err_code = 0;
+        return false;
+    }
     virtual int  get_frame(uint8_t* dst, long buf_bytes, int wait_ms, int& err_code) = 0;
     virtual void close_camera() = 0;
 };

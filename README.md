@@ -44,7 +44,7 @@ sudo apt install build-essential libsdl2-dev libusb-1.0-0 libcfitsio-bin
 ## Build and Run
 
 ```bash
-make -j$(nproc)
+make
 ./FastCatch
 ```
 

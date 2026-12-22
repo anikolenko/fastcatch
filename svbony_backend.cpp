@@ -111,6 +111,27 @@ public:
         if (!c_gain.ok) { c_gain.min = 0;  c_gain.max = 500;      c_gain.def = 100;   c_gain.ok = true; }
         if (!c_exp.ok)  { c_exp.min  = 10; c_exp.max  = 10000000; c_exp.def  = 30000; c_exp.ok  = true; }
 
+#ifdef SVB_WB_R
+        Caps c_wb_r = query_caps(SVB_WB_R);
+#else
+        Caps c_wb_r{};
+#endif
+#ifdef SVB_WB_G
+        Caps c_wb_g = query_caps(SVB_WB_G);
+#else
+        Caps c_wb_g{};
+#endif
+#ifdef SVB_WB_B
+        Caps c_wb_b = query_caps(SVB_WB_B);
+#else
+        Caps c_wb_b{};
+#endif
+        bool auto_wb_ok = false;
+#ifdef SVB_AUTO_WB
+        Caps c_awb = query_caps(SVB_AUTO_WB);
+        auto_wb_ok = c_awb.ok;
+#endif
+
         out_info.backend_name     = "SVBCameraSDK";
         out_info.model_name       = info.FriendlyName;
         out_info.serial_number    = info.CameraSN;
@@ -127,6 +148,10 @@ public:
         out_info.roi_step_h       = 2;
         out_info.gain_caps        = c_gain;
         out_info.exp_caps         = c_exp;
+        out_info.wb_r_caps        = c_wb_r;
+        out_info.wb_g_caps        = c_wb_g;
+        out_info.wb_b_caps        = c_wb_b;
+        out_info.supports_auto_wb = auto_wb_ok;
         return true;
     }
 
@@ -190,6 +215,36 @@ public:
         SVB_ERROR_CODE e = SVBSetControlValue(id_, SVB_GAIN, gain, SVB_FALSE);
         err_code = (int)e;
         return e == SVB_SUCCESS;
+    }
+
+    bool set_wb_channels(long r, long g, long b, int& err_code) override {
+        (void)r; (void)g; (void)b;
+        err_code = 0;
+        if (id_ < 0) { err_code = -1; return false; }
+        bool any_ok = false;
+#ifdef SVB_WB_R
+        if (SVBSetControlValue(id_, SVB_WB_R, r, SVB_FALSE) == SVB_SUCCESS) any_ok = true;
+#endif
+#ifdef SVB_WB_G
+        if (SVBSetControlValue(id_, SVB_WB_G, g, SVB_FALSE) == SVB_SUCCESS) any_ok = true;
+#endif
+#ifdef SVB_WB_B
+        if (SVBSetControlValue(id_, SVB_WB_B, b, SVB_FALSE) == SVB_SUCCESS) any_ok = true;
+#endif
+        return any_ok;
+    }
+
+    bool set_auto_wb(bool enabled, int& err_code) override {
+        err_code = 0;
+        if (id_ < 0) { err_code = -1; return false; }
+#ifdef SVB_AUTO_WB
+        SVB_ERROR_CODE e = SVBSetControlValue(id_, SVB_AUTO_WB, enabled ? 1 : 0, SVB_FALSE);
+        err_code = (int)e;
+        return e == SVB_SUCCESS;
+#else
+        (void)enabled;
+        return false;
+#endif
     }
 
     int get_frame(uint8_t* dst, long buf_bytes, int wait_ms, int& err_code) override {

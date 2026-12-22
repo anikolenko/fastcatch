@@ -2,16 +2,16 @@
 // Foundation for meteor detection and clip/sequence capture.
 //
 // Build (or use `make`):
-//   g++ -O3 -march=native -ffast-math -std=c++17 \
-//       fastcatch.cpp svbony_backend.cpp \
-//       ./SVBCameraSDK/lib/x64/libSVBCameraSDK.so \
-//       /lib/x86_64-linux-gnu/libusb-1.0.so \
-//       -o FastCatch \
-//       -I. -I./SVBCameraSDK/include \
-//       $(sdl2-config --cflags --libs) -lpthread \
+//   g++ -O3 -march=native -ffast-math -std=c++17
+//       fastcatch.cpp svbony_backend.cpp
+//       ./SVBCameraSDK/lib/x64/libSVBCameraSDK.so
+//       /lib/x86_64-linux-gnu/libusb-1.0.so
+//       -o FastCatch
+//       -I. -I./SVBCameraSDK/include
+//       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.1"
+#define FASTCATCH_VERSION "2026.12.8"
 
 #include <SDL2/SDL.h>
 #include "camera_backend.h"
@@ -259,9 +259,17 @@ static bool has_fpack_tool() {
     return std::system("fpack -V >/dev/null 2>&1") == 0;
 }
 
+static int64_t unix_to_filetime_100ns(std::chrono::system_clock::time_point tp) {
+    using namespace std::chrono;
+    auto ns = duration_cast<nanoseconds>(tp.time_since_epoch()).count();
+    constexpr int64_t EPOCH_DIFF_100NS = 11644473600LL * 10000000LL;
+    return (ns / 100) + EPOCH_DIFF_100NS;
+}
+
 enum RecFormat { REC_FITS = 0, REC_FIT_FZ = 1, REC_SER = 2 };
 enum StopMode  { STOP_FRAMES = 0, STOP_SECONDS = 1 };
 enum PreviewMode { PREV_LINEAR = 0, PREV_STRETCH = 1, PREV_AUTO_STF = 2, PREV_COUNT };
+enum ClipColor { CLIP_GREEN = 0, CLIP_RED = 1, CLIP_BLUE = 2, CLIP_COLOR_COUNT };
 
 enum ExpRangeId {
     EXP_RANGE_US_100 = 0,
@@ -417,7 +425,13 @@ struct CameraConfig {
     double focal_mm = 1200.0;
     double pixel_size_um = 2.9;
     bool show_crosshair = false;
+    bool show_clip = false;
+    int clip_color = CLIP_GREEN;
     int preview_mode = PREV_LINEAR;
+    bool auto_wb = false;
+    double wb_r = 1.0;
+    double wb_g = 1.0;
+    double wb_b = 1.0;
     double zoom = 1.0;
     double pan_x = 0.0;
     double pan_y = 0.0;
@@ -454,8 +468,14 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
             else if (k == "focal_mm")       cfg.focal_mm = std::max(0.0, std::stod(v));
             else if (k == "pixel_size_um")  cfg.pixel_size_um = std::max(0.0, std::stod(v));
             else if (k == "show_crosshair") cfg.show_crosshair = (v == "1" || v == "true");
+            else if (k == "show_clip")      cfg.show_clip = (v == "1" || v == "true");
+            else if (k == "clip_color")     cfg.clip_color = std::clamp(std::stoi(v), 0, (int)CLIP_COLOR_COUNT - 1);
             else if (k == "preview_mode")   cfg.preview_mode = std::clamp(std::stoi(v), 0, (int)PREV_COUNT - 1);
             else if (k == "auto_stretch")   cfg.preview_mode = (v == "1" || v == "true") ? PREV_AUTO_STF : PREV_LINEAR;
+            else if (k == "auto_wb")        cfg.auto_wb = (v == "1" || v == "true");
+            else if (k == "wb_r")           cfg.wb_r = std::clamp(std::stod(v), 0.25, 4.0);
+            else if (k == "wb_g")           cfg.wb_g = std::clamp(std::stod(v), 0.25, 4.0);
+            else if (k == "wb_b")           cfg.wb_b = std::clamp(std::stod(v), 0.25, 4.0);
             else if (k == "zoom")           cfg.zoom = std::clamp(std::stod(v), 0.25, 8.0);
             else if (k == "pan_x")          cfg.pan_x = std::stod(v);
             else if (k == "pan_y")          cfg.pan_y = std::stod(v);
@@ -490,7 +510,13 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "focal_mm=" << cfg.focal_mm << "\n"
             << "pixel_size_um=" << cfg.pixel_size_um << "\n"
             << "show_crosshair=" << (cfg.show_crosshair ? 1 : 0) << "\n"
+            << "show_clip=" << (cfg.show_clip ? 1 : 0) << "\n"
+            << "clip_color=" << cfg.clip_color << "\n"
             << "preview_mode=" << cfg.preview_mode << "\n"
+            << "auto_wb=" << (cfg.auto_wb ? 1 : 0) << "\n"
+            << "wb_r=" << cfg.wb_r << "\n"
+            << "wb_g=" << cfg.wb_g << "\n"
+            << "wb_b=" << cfg.wb_b << "\n"
             << "zoom=" << cfg.zoom << "\n"
             << "pan_x=" << cfg.pan_x << "\n"
             << "pan_y=" << cfg.pan_y << "\n"
@@ -626,6 +652,7 @@ public:
         if (!out_) return false;
         path_ = path;
         frames_ = 0;
+        timestamps_.clear();
         W_ = W; H_ = H; bits_ = bits; color_ = color;
 
         int32_t color_id = 0;
@@ -662,7 +689,7 @@ public:
         return (bool)out_;
     }
 
-    bool write_frame(const uint8_t* raw, int cur_type) {
+    bool write_frame(const uint8_t* raw, int cur_type, int64_t ts_filetime_100ns = 0) {
         if (!out_ || !out_.is_open()) return false;
         const size_t npix = (size_t)W_ * H_;
         if (bits_ <= 8) {
@@ -686,14 +713,46 @@ public:
                 out_.write((const char*)raw, (std::streamsize)(npix * 2));
             }
         }
+        if (!out_) return false;
+
+        int64_t ts = (ts_filetime_100ns > 0)
+            ? ts_filetime_100ns
+            : unix_to_filetime_100ns(std::chrono::system_clock::now());
+        if (!timestamps_.empty() && ts < timestamps_.back()) {
+            ts = timestamps_.back();
+        }
+        timestamps_.push_back(ts);
         frames_++;
-        return (bool)out_;
+        return true;
     }
 
     bool is_open() const { return out_.is_open(); }
 
     void close() {
         if (out_.is_open()) {
+            auto write_i64_le = [&](std::streamoff off, int64_t v) {
+                out_.seekp(off, std::ios::beg);
+                uint64_t u = (uint64_t)v;
+                char tb[8];
+                for (int i = 0; i < 8; ++i) tb[i] = (char)((u >> (i * 8)) & 0xFF);
+                out_.write(tb, 8);
+            };
+
+            if (!timestamps_.empty()) {
+                out_.seekp(0, std::ios::end);
+                int64_t prev = 0;
+                for (int64_t ts : timestamps_) {
+                    if (ts < prev) ts = prev;
+                    prev = ts;
+                    uint64_t u = (uint64_t)ts;
+                    char tb[8];
+                    for (int i = 0; i < 8; ++i) tb[i] = (char)((u >> (i * 8)) & 0xFF);
+                    out_.write(tb, 8);
+                }
+                write_i64_le(14, timestamps_.back());
+                write_i64_le(22, timestamps_.front());
+            }
+
             out_.seekp(38, std::ios::beg);
             int32_t fc = frames_;
             char b[4] = {(char)(fc & 0xFF), (char)((fc >> 8) & 0xFF),
@@ -710,6 +769,7 @@ private:
     fs::path path_;
     std::vector<uint8_t> tmp8_;
     std::vector<uint16_t> tmp16_;
+    std::vector<int64_t> timestamps_;
     int W_ = 0, H_ = 0, bits_ = 8, frames_ = 0;
     bool color_ = false;
 };
@@ -727,6 +787,7 @@ struct WriteJob {
     int W = 0, H = 0;
     long exp_us = 0;
     long gain = 0;
+    int64_t ts_filetime_100ns = 0;
     bool is_color = false;
     CameraBayerPattern bayer = CAM_BAYER_RG;
     FitsMeta meta{};
@@ -745,7 +806,14 @@ struct Shared {
     std::atomic<uint64_t> timeouts{0};
     std::atomic<int>      last_err{0};
 
+    std::atomic<bool> auto_wb{false};
+    std::atomic<double> wb_r{1.0};
+    std::atomic<double> wb_g{1.0};
+    std::atomic<double> wb_b{1.0};
+    std::atomic<uint64_t> wb_ver{0};
+
     std::atomic<uint64_t> roi_ver{0};
+    std::atomic<int> roi_drop_frames{0};
 
     std::atomic<bool> rec_active{false};
     std::atomic<bool> rec_stop_req{false};
@@ -785,6 +853,31 @@ struct Shared {
     bool writer_stop = false;
 };
 
+static long scale_wb_to_caps(double gain_val, const Caps& c, double fallback_def) {
+    if (!c.ok || c.max <= c.min) return (long)std::llround(gain_val * fallback_def);
+    double norm = std::clamp((gain_val - 0.25) / (4.0 - 0.25), 0.0, 1.0);
+    long v = (long)std::llround(c.min + norm * (double)(c.max - c.min));
+    return std::max(c.min, std::min(c.max, v));
+}
+
+static bool ensure_dir_ready(const fs::path& dir_path, Shared& S) {
+    std::error_code ec;
+    if (fs::exists(dir_path, ec)) {
+        if (fs::is_directory(dir_path, ec)) return true;
+        std::lock_guard<std::mutex> lk(S.cfg_m);
+        S.status_msg = "Save Dir is not a directory";
+        return false;
+    }
+    fs::create_directories(dir_path, ec);
+    if (ec) {
+        std::fprintf(stderr, "mkdir failed for %s: %s\n", dir_path.c_str(), ec.message().c_str());
+        std::lock_guard<std::mutex> lk(S.cfg_m);
+        S.status_msg = "mkdir err: " + ec.message().substr(0, 20);
+        return false;
+    }
+    return true;
+}
+
 static void writer_loop(Shared& S) {
     SerWriter ser;
     bool ser_ok = false;
@@ -806,6 +899,10 @@ static void writer_loop(Shared& S) {
             ser_ok = false;
             ser_gen = job.rec_gen;
 
+            if (!ensure_dir_ready(job.dir_path, S)) {
+                if (job.rec_gen == S.rec_gen.load()) S.rec_dropped.fetch_add(1);
+                continue;
+            }
             fs::path full = job.dir_path / (job.base_name + ".ser");
             int bits = (job.img_type == CAM_FMT_RAW8) ? 8 : 16;
             ser_ok = ser.open(full, job.W, job.H, bits, job.is_color, job.bayer, job.model_name);
@@ -828,42 +925,45 @@ static void writer_loop(Shared& S) {
 
         bool ok = false;
         if (job.fmt == REC_SER) {
-            ok = ser_ok && (job.rec_gen == ser_gen) && ser.write_frame(job.data.data(), job.img_type);
-        } else if (job.fmt == REC_FITS) {
-            fs::path full = job.dir_path / (job.base_name + ".fits");
-            ok = write_fits_file(full, job.data.data(), job.W, job.H,
-                                 job.img_type, job.exp_us, job.gain, job.model_name, job.meta);
-        } else if (job.fmt == REC_FIT_FZ) {
-            fs::path tmp_fits = job.dir_path / (job.base_name + ".fits");
-            fs::path tmp_fz   = job.dir_path / (job.base_name + ".fits.fz");
-            fs::path out_fz   = job.dir_path / (job.base_name + ".fit.fz");
-            if (write_fits_file(tmp_fits, job.data.data(), job.W, job.H,
-                                job.img_type, job.exp_us, job.gain, job.model_name, job.meta)) {
-                std::string q_arg = (job.fpack_q > 0) ? (" -q " + std::to_string(job.fpack_q)) : "";
-                std::string cmd = "fpack -D" + q_arg + " \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
-                int rc = std::system(cmd.c_str());
-                std::error_code ec;
-                bool fallback_used = false;
-                if ((rc != 0 || !fs::exists(tmp_fz, ec)) && job.fpack_q > 0 && fs::exists(tmp_fits, ec)) {
-                    std::string cmd_lossless = "fpack -D \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
-                    rc = std::system(cmd_lossless.c_str());
-                    fallback_used = (rc == 0 && fs::exists(tmp_fz, ec));
-                }
-                if (rc == 0 && fs::exists(tmp_fz, ec)) {
-                    fs::remove(out_fz, ec);
-                    fs::rename(tmp_fz, out_fz, ec);
-                    ok = !ec;
-                    if (ok && fallback_used) {
-                        std::lock_guard<std::mutex> lk(S.cfg_m);
-                        S.status_msg = "fpack fallback lossless";
+            ok = ser_ok && (job.rec_gen == ser_gen) &&
+                 ser.write_frame(job.data.data(), job.img_type, job.ts_filetime_100ns);
+        } else if (ensure_dir_ready(job.dir_path, S)) {
+            if (job.fmt == REC_FITS) {
+                fs::path full = job.dir_path / (job.base_name + ".fits");
+                ok = write_fits_file(full, job.data.data(), job.W, job.H,
+                                     job.img_type, job.exp_us, job.gain, job.model_name, job.meta);
+            } else if (job.fmt == REC_FIT_FZ) {
+                fs::path tmp_fits = job.dir_path / (job.base_name + ".fits");
+                fs::path tmp_fz   = job.dir_path / (job.base_name + ".fits.fz");
+                fs::path out_fz   = job.dir_path / (job.base_name + ".fit.fz");
+                if (write_fits_file(tmp_fits, job.data.data(), job.W, job.H,
+                                    job.img_type, job.exp_us, job.gain, job.model_name, job.meta)) {
+                    std::string q_arg = (job.fpack_q > 0) ? (" -q " + std::to_string(job.fpack_q)) : "";
+                    std::string cmd = "fpack -D" + q_arg + " \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
+                    int rc = std::system(cmd.c_str());
+                    std::error_code ec;
+                    bool fallback_used = false;
+                    if ((rc != 0 || !fs::exists(tmp_fz, ec)) && job.fpack_q > 0 && fs::exists(tmp_fits, ec)) {
+                        std::string cmd_lossless = "fpack -D \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
+                        rc = std::system(cmd_lossless.c_str());
+                        fallback_used = (rc == 0 && fs::exists(tmp_fz, ec));
                     }
-                } else {
-                    std::fprintf(stderr, "fpack failed rc=%d for %s\n", rc, tmp_fits.c_str());
-                    fs::remove(tmp_fits, ec);
-                    fs::remove(tmp_fz, ec);
-                    ok = false;
-                    std::lock_guard<std::mutex> lk(S.cfg_m);
-                    S.status_msg = "fpack failed (rc=" + std::to_string(rc) + ")";
+                    if (rc == 0 && fs::exists(tmp_fz, ec)) {
+                        fs::remove(out_fz, ec);
+                        fs::rename(tmp_fz, out_fz, ec);
+                        ok = !ec;
+                        if (ok && fallback_used) {
+                            std::lock_guard<std::mutex> lk(S.cfg_m);
+                            S.status_msg = "fpack fallback lossless";
+                        }
+                    } else {
+                        std::fprintf(stderr, "fpack failed rc=%d for %s\n", rc, tmp_fits.c_str());
+                        fs::remove(tmp_fits, ec);
+                        fs::remove(tmp_fz, ec);
+                        ok = false;
+                        std::lock_guard<std::mutex> lk(S.cfg_m);
+                        S.status_msg = "fpack failed (rc=" + std::to_string(rc) + ")";
+                    }
                 }
             }
         }
@@ -888,6 +988,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
     long cur_gain = -1, cur_exp = -1;
     int  cur_type = -1;
     uint64_t cur_roi_ver = 0;
+    uint64_t cur_wb_ver = 0;
     RoiRect cur_roi{};
     int cur_w = MAX_W, cur_h = MAX_H;
     bool running = false;
@@ -932,6 +1033,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
     };
 
     auto stop_recording = [&](const char* reason) {
+        long queued_snap = rec_enqueued;
         if (ser_session_open) {
             WriteJob j;
             j.kind = 2;
@@ -950,7 +1052,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         space_checked_on_start = false;
         last_space_tp = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lk(S.cfg_m);
-        S.status_msg = std::string("Rec stopped (") + reason + "): S=" + std::to_string(S.rec_saved.load())
+        S.status_msg = std::string("Rec stopped (") + reason + "): Q=" + std::to_string(queued_snap)
                        + " D=" + std::to_string(S.rec_dropped.load());
     };
 
@@ -959,8 +1061,8 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             stop_recording("manual");
         }
 
-        int wt = S.want_type.load();
-        uint64_t rv = S.roi_ver.load();
+        int wt = S.want_type.load(std::memory_order_relaxed);
+        uint64_t rv = S.roi_ver.load(std::memory_order_relaxed);
         if (wt != cur_type || rv != cur_roi_ver) {
             if (rec_was_active) stop_recording(wt != cur_type ? "format changed" : "ROI changed");
 
@@ -980,8 +1082,6 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             cur_w = (cur_roi.active && cur_roi.w > 0) ? cur_roi.w : MAX_W;
             cur_h = (cur_roi.active && cur_roi.h > 0) ? cur_roi.h : MAX_H;
             running = true;
-            cur_gain = -1;
-            cur_exp  = -1;
             std::fill(buf.begin(), buf.end(), 0);
             {
                 std::lock_guard<std::mutex> lk(S.m);
@@ -1017,6 +1117,25 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             }
         }
 
+        uint64_t wbv = S.wb_ver.load();
+        if (wbv != cur_wb_ver && dev.is_color) {
+            bool awb = S.auto_wb.load();
+            double r = S.wb_r.load();
+            double gr = S.wb_g.load();
+            double b = S.wb_b.load();
+            int ec = 0;
+            if (dev.supports_auto_wb) {
+                cam->set_auto_wb(awb, ec);
+            }
+            if (!awb && (dev.wb_r_caps.ok || dev.wb_g_caps.ok || dev.wb_b_caps.ok)) {
+                long sr = scale_wb_to_caps(r,  dev.wb_r_caps, dev.wb_r_caps.ok ? (double)dev.wb_r_caps.def : 1.0);
+                long sg = scale_wb_to_caps(gr, dev.wb_g_caps, dev.wb_g_caps.ok ? (double)dev.wb_g_caps.def : 1.0);
+                long sb = scale_wb_to_caps(b,  dev.wb_b_caps, dev.wb_b_caps.ok ? (double)dev.wb_b_caps.def : 1.0);
+                cam->set_wb_channels(sr, sg, sb, ec);
+            }
+            cur_wb_ver = wbv;
+        }
+
         bool want_rec = S.rec_active.load();
         if (want_rec && !rec_was_active) {
             std::string dir_str;
@@ -1031,6 +1150,9 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             fs::path dir_path(dir_str.empty() ? "./camera-images" : dir_str);
             std::error_code ec;
             fs::create_directories(dir_path, ec);
+            if (ec) {
+                std::fprintf(stderr, "Failed to create dir %s: %s\n", dir_path.c_str(), ec.message().c_str());
+            }
 
             size_t cap = compute_queue_capacity((size_t)cur_w * cur_h * type_bytes_per_pixel(cur_type));
             S.writer_queue_cap.store(cap);
@@ -1098,14 +1220,29 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             }
         }
 
+        if (S.want_type.load(std::memory_order_relaxed) != cur_type ||
+            S.roi_ver.load(std::memory_order_relaxed) != cur_roi_ver) {
+            continue;
+        }
+
         if (buf.size() < max_bytes) buf.resize(max_bytes);
         size_t sz = (size_t)cur_w * cur_h * type_bytes_per_pixel(cur_type);
-        int waitms = std::max<int>(1000, (int)std::min<long>(60000L, cur_exp / 1000) * 2 + 1000);
+        int exp_ms = (int)std::clamp<long>(cur_exp / 1000L, 1L, 60000L);
+        int waitms = S.rec_active.load(std::memory_order_relaxed)
+            ? std::clamp(exp_ms * 2 + 200, 250, 5000)
+            : std::clamp(exp_ms + 50, 100, 250);
         int sdk_err = 0;
 
         int gr = cam->get_frame(buf.data(), (long)sz, waitms, sdk_err);
         if (gr == 1) {
+            int skip = S.roi_drop_frames.load();
+            if (skip > 0) {
+                S.roi_drop_frames.store(skip - 1);
+                continue;
+            }
+
             auto frame_tp = std::chrono::steady_clock::now();
+            int64_t frame_ts = unix_to_filetime_100ns(std::chrono::system_clock::now());
             if (S.rec_active.load()) {
                 if (have_last_frame_tp) {
                     double dt_f = std::chrono::duration<double>(frame_tp - last_frame_tp).count();
@@ -1139,6 +1276,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 j.W = cur_w; j.H = cur_h;
                 j.exp_us = cur_exp;
                 j.gain = cur_gain;
+                j.ts_filetime_100ns = frame_ts;
                 j.is_color = dev.is_color;
                 j.bayer = dev.bayer;
                 j.meta = meta;
@@ -1197,10 +1335,54 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
 }
 
 // ============================================================================
-// Fast 2x2 debayer/mono -> RGB24, RAW Stretch/STF, and statistics
+// Fast 2x2 debayer/mono -> RGB24, WB, RAW Stretch/STF, clipping, and stats
 // ============================================================================
 
+struct WbGains {
+    double r = 1.0;
+    double g = 1.0;
+    double b = 1.0;
+};
+
+template <typename T>
+static WbGains compute_auto_wb_gains(const T* src, int W, int H, int rx, int ry, int bx, int by, double max_val) {
+    WbGains out{1.0, 1.0, 1.0};
+    if (!src || W < 4 || H < 4) return out;
+
+    double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+    uint64_t cnt_r = 0, cnt_g = 0, cnt_b = 0;
+    const double sat = max_val * 0.98;
+    const int ri = (ry << 1) + rx;
+    const int bi = (by << 1) + bx;
+
+    for (int y = 0; y + 1 < H; y += 2) {
+        const T* r0 = src + (size_t)y * W;
+        const T* r1 = r0 + W;
+        for (int x = 0; x + 1 < W; x += 2) {
+            double p[4] = {(double)r0[x], (double)r0[x + 1], (double)r1[x], (double)r1[x + 1]};
+            double R = p[ri], B = p[bi];
+            double G = (p[0] + p[1] + p[2] + p[3] - R - B) * 0.5;
+            if (std::max({R, G, B}) >= sat) continue;
+            sum_r += R; ++cnt_r;
+            sum_g += G; ++cnt_g;
+            sum_b += B; ++cnt_b;
+        }
+    }
+    if (!cnt_r || !cnt_g || !cnt_b) return out;
+
+    double mean_r = sum_r / (double)cnt_r;
+    double mean_g = sum_g / (double)cnt_g;
+    double mean_b = sum_b / (double)cnt_b;
+    if (mean_r < 1.0 || mean_g < 1.0 || mean_b < 1.0) return out;
+
+    out.r = std::clamp(mean_g / mean_r, 0.25, 4.0);
+    out.g = 1.0;
+    out.b = std::clamp(mean_g / mean_b, 0.25, 4.0);
+    return out;
+}
+
 struct RawStretchParams {
+    bool valid = false;
     double lo = 0.0;
     double hi = 255.0;
     double m  = 0.5;
@@ -1237,7 +1419,7 @@ static RawStretchParams compute_raw_stretch_params(const T* src, int W, int H, i
     for (size_t i = 0; i < npix; i += step) {
         s.push_back((double)src[i]);
     }
-    if (s.size() < 8) { p.lo = 0.0; p.hi = max_adu; return p; }
+    if (s.size() < 8) { p.lo = 0.0; p.hi = max_adu; p.valid = true; return p; }
 
     auto at_pct = [&](double pct) -> double {
         std::vector<double> tmp = s;
@@ -1250,6 +1432,7 @@ static RawStretchParams compute_raw_stretch_params(const T* src, int W, int H, i
         p.lo = at_pct(0.002);
         p.hi = at_pct(0.998);
         if (p.hi <= p.lo + 1.0) p.hi = p.lo + 1.0;
+        p.valid = true;
         return p;
     }
 
@@ -1268,30 +1451,49 @@ static RawStretchParams compute_raw_stretch_params(const T* src, int W, int H, i
     constexpr double target_bg = 0.25;
     double m = (bg * (target_bg - 1.0)) / ((2.0 * target_bg - 1.0) * bg - target_bg);
     p.m = std::clamp(m, 1e-4, 0.9999);
+    p.valid = true;
     return p;
 }
 
 template <typename T>
-static void process_half_frame(const T* __restrict__ src, int W, int H, int shift,
+static void process_half_frame(const T* __restrict__ src, int W, int H, int bits, int shift,
                                int rx, int ry, int bx, int by, bool is_color,
                                PreviewMode mode, const RawStretchParams& sp,
-                               uint8_t* __restrict__ dst, int pitch) {
-    if (!src || !dst || W < 2 || H < 2 || pitch <= 0) return;
+                               const WbGains& wb,
+                               uint8_t* __restrict__ dst, int pitch,
+                               std::vector<uint8_t>& clip_mask_out,
+                               int& clip_w_out, int& clip_h_out) {
+    if (!src || !dst || W < 2 || H < 2 || pitch <= 0) {
+        clip_mask_out.clear();
+        clip_w_out = 0;
+        clip_h_out = 0;
+        return;
+    }
     const int w2 = W >> 1;
     const int h2 = H >> 1;
     const int ri = (ry << 1) + rx;
     const int bi = (by << 1) + bx;
     const bool stretch = (mode != PREV_LINEAR);
+    const uint32_t raw_max = (1u << std::clamp(bits, 1, 16)) - 1u;
+    const uint32_t sat_thr = std::max<uint32_t>(1u, (uint32_t)std::llround((double)raw_max * 0.995));
+
+    clip_w_out = w2;
+    clip_h_out = h2;
+    clip_mask_out.assign((size_t)w2 * h2, 0);
 
     if (!is_color) {
         for (int y = 0; y < h2; ++y) {
             const T* r0 = src + (size_t)(y << 1) * W;
             const T* r1 = r0 + W;
             uint8_t* o = dst + (size_t)y * pitch;
+            uint8_t* cm = clip_mask_out.data() + (size_t)y * w2;
             for (int x = 0; x < w2; ++x) {
                 const int x2 = x << 1;
-                uint32_t sum4 = (uint32_t)r0[x2] + (uint32_t)r0[x2 + 1] +
-                                (uint32_t)r1[x2] + (uint32_t)r1[x2 + 1];
+                uint32_t p0 = r0[x2], p1 = r0[x2 + 1], p2 = r1[x2], p3 = r1[x2 + 1];
+                if (p0 >= sat_thr || p1 >= sat_thr || p2 >= sat_thr || p3 >= sat_thr) {
+                    cm[x] = 1;
+                }
+                uint32_t sum4 = p0 + p1 + p2 + p3;
                 uint8_t v;
                 if (stretch) {
                     v = eval_raw_stretch_u8((double)sum4 * 0.25, sp);
@@ -1312,26 +1514,111 @@ static void process_half_frame(const T* __restrict__ src, int W, int H, int shif
         const T* r0 = src + (size_t)(y << 1) * W;
         const T* r1 = r0 + W;
         uint8_t* o = dst + (size_t)y * pitch;
+        uint8_t* cm = clip_mask_out.data() + (size_t)y * w2;
         for (int x = 0; x < w2; ++x) {
             const int x2 = x << 1;
             uint32_t b[4] = {r0[x2], r0[x2 + 1], r1[x2], r1[x2 + 1]};
+            if (b[0] >= sat_thr || b[1] >= sat_thr || b[2] >= sat_thr || b[3] >= sat_thr) {
+                cm[x] = 1;
+            }
             uint32_t R = b[ri];
             uint32_t B = b[bi];
             uint32_t G = (b[0] + b[1] + b[2] + b[3] - R - B) >> 1;
 
+            double Rd = (double)R * wb.r;
+            double Gd = (double)G * wb.g;
+            double Bd = (double)B * wb.b;
+
             if (stretch) {
-                o[0] = eval_raw_stretch_u8((double)R, sp);
-                o[1] = eval_raw_stretch_u8((double)G, sp);
-                o[2] = eval_raw_stretch_u8((double)B, sp);
+                o[0] = eval_raw_stretch_u8(Rd, sp);
+                o[1] = eval_raw_stretch_u8(Gd, sp);
+                o[2] = eval_raw_stretch_u8(Bd, sp);
             } else {
-                R >>= shift; G >>= shift; B >>= shift;
-                o[0] = (uint8_t)std::min<uint32_t>(R, 255u);
-                o[1] = (uint8_t)std::min<uint32_t>(G, 255u);
-                o[2] = (uint8_t)std::min<uint32_t>(B, 255u);
+                uint32_t r8 = (uint32_t)std::max(0.0, Rd) >> shift;
+                uint32_t g8 = (uint32_t)std::max(0.0, Gd) >> shift;
+                uint32_t b8 = (uint32_t)std::max(0.0, Bd) >> shift;
+                o[0] = (uint8_t)std::min<uint32_t>(r8, 255u);
+                o[1] = (uint8_t)std::min<uint32_t>(g8, 255u);
+                o[2] = (uint8_t)std::min<uint32_t>(b8, 255u);
             }
             o += 3;
         }
     }
+}
+
+static SDL_Color clip_color_rgba(ClipColor cc) {
+    switch (cc) {
+        case CLIP_RED:   return SDL_Color{255, 32, 32, 255};
+        case CLIP_BLUE:  return SDL_Color{32, 130, 255, 255};
+        case CLIP_GREEN:
+        default:         return SDL_Color{25, 255, 70, 255};
+    }
+}
+
+static void draw_clip_overlay(SDL_Renderer* ren, const std::vector<uint8_t>& mask,
+                              int mw, int mh, const SDL_Rect& dst_rect,
+                              const SDL_Rect& clip_rect, ClipColor cc,
+                              const SDL_Rect* mask_sub = nullptr) {
+    if (!ren || mask.empty() || mw <= 0 || mh <= 0 || dst_rect.w <= 0 || dst_rect.h <= 0) return;
+
+    SDL_Rect draw_clip{};
+    if (!SDL_IntersectRect(&dst_rect, &clip_rect, &draw_clip) || draw_clip.w <= 0 || draw_clip.h <= 0) {
+        return;
+    }
+
+    int mx0 = 0, my0 = 0, mw_use = mw, mh_use = mh;
+    if (mask_sub) {
+        mx0 = std::clamp(mask_sub->x, 0, mw - 1);
+        my0 = std::clamp(mask_sub->y, 0, mh - 1);
+        mw_use = std::clamp(mask_sub->w, 1, mw - mx0);
+        mh_use = std::clamp(mask_sub->h, 1, mh - my0);
+    }
+
+    SDL_Rect prev_clip{};
+    SDL_bool had_clip = SDL_RenderIsClipEnabled(ren);
+    if (had_clip) SDL_RenderGetClipRect(ren, &prev_clip);
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(ren, &prev_blend);
+
+    SDL_RenderSetClipRect(ren, &draw_clip);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+
+    SDL_Color col = clip_color_rgba(cc);
+    SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, 255);
+
+    const double sx = (double)dst_rect.w / (double)mw_use;
+    const double sy = (double)dst_rect.h / (double)mh_use;
+    const int step_x = std::max(1, (int)std::floor(1.0 / std::max(1e-6, sx)));
+    const int step_y = std::max(1, (int)std::floor(1.0 / std::max(1e-6, sy)));
+    const int mark_w = std::clamp((int)std::ceil(sx), 4, 8);
+    const int mark_h = std::clamp((int)std::ceil(sy), 4, 8);
+
+    std::vector<SDL_Rect> rects;
+    rects.reserve(1024);
+
+    for (int y = 0; y < mh_use; y += step_y) {
+        const uint8_t* row = mask.data() + (size_t)(my0 + y) * mw;
+        int py = dst_rect.y + (int)std::floor(y * sy);
+        if (py + mark_h < draw_clip.y) continue;
+        if (py > draw_clip.y + draw_clip.h) break;
+        for (int x = 0; x < mw_use; x += step_x) {
+            if (!row[mx0 + x]) continue;
+            int px = dst_rect.x + (int)std::floor(x * sx);
+            if (px + mark_w < draw_clip.x || px > draw_clip.x + draw_clip.w) continue;
+            rects.push_back(SDL_Rect{px, py, mark_w, mark_h});
+            if (rects.size() >= 2048) {
+                SDL_RenderFillRects(ren, rects.data(), (int)rects.size());
+                rects.clear();
+            }
+        }
+    }
+    if (!rects.empty()) {
+        SDL_RenderFillRects(ren, rects.data(), (int)rects.size());
+    }
+
+    SDL_SetRenderDrawBlendMode(ren, prev_blend);
+    if (had_clip) SDL_RenderSetClipRect(ren, &prev_clip);
+    else SDL_RenderSetClipRect(ren, nullptr);
 }
 
 static void bayer_offsets(CameraBayerPattern p, int& rx, int& ry, int& bx, int& by) {
@@ -1442,20 +1729,43 @@ static void draw_full_sensor_hatch_overlay(SDL_Renderer* ren, const SDL_Rect& fu
         return;
     }
 
-    SDL_RenderSetClipRect(ren, &hatch_clip);
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(ren, &prev_blend);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
+    SDL_Rect roi_clamped{};
+    bool has_roi = SDL_IntersectRect(&roi_rect, &hatch_clip, &roi_clamped) &&
+                   roi_clamped.w > 0 && roi_clamped.h > 0;
+
+    SDL_Rect bands[4]{};
+    int band_count = 0;
+    if (!has_roi) {
+        bands[band_count++] = hatch_clip;
+    } else {
+        int hc_x1 = hatch_clip.x + hatch_clip.w;
+        int hc_y1 = hatch_clip.y + hatch_clip.h;
+        int r_x1  = roi_clamped.x + roi_clamped.w;
+        int r_y1  = roi_clamped.y + roi_clamped.h;
+
+        if (roi_clamped.y > hatch_clip.y) {
+            bands[band_count++] = SDL_Rect{hatch_clip.x, hatch_clip.y, hatch_clip.w, roi_clamped.y - hatch_clip.y};
+        }
+        if (hc_y1 > r_y1) {
+            bands[band_count++] = SDL_Rect{hatch_clip.x, r_y1, hatch_clip.w, hc_y1 - r_y1};
+        }
+        if (roi_clamped.x > hatch_clip.x) {
+            bands[band_count++] = SDL_Rect{hatch_clip.x, roi_clamped.y, roi_clamped.x - hatch_clip.x, roi_clamped.h};
+        }
+        if (hc_x1 > r_x1) {
+            bands[band_count++] = SDL_Rect{r_x1, roi_clamped.y, hc_x1 - r_x1, roi_clamped.h};
+        }
+    }
+
     SDL_SetRenderDrawColor(ren, 28, 34, 44, 55);
-    SDL_Rect top_band{ full_rect.x, full_rect.y, full_rect.w, std::max(0, roi_rect.y - full_rect.y) };
-    SDL_Rect bot_band{ full_rect.x, roi_rect.y + roi_rect.h, full_rect.w,
-                       std::max(0, (full_rect.y + full_rect.h) - (roi_rect.y + roi_rect.h)) };
-    SDL_Rect left_band{ full_rect.x, roi_rect.y, std::max(0, roi_rect.x - full_rect.x), roi_rect.h };
-    SDL_Rect right_band{ roi_rect.x + roi_rect.w, roi_rect.y,
-                         std::max(0, (full_rect.x + full_rect.w) - (roi_rect.x + roi_rect.w)), roi_rect.h };
-    if (top_band.h > 0)   SDL_RenderFillRect(ren, &top_band);
-    if (bot_band.h > 0)   SDL_RenderFillRect(ren, &bot_band);
-    if (left_band.w > 0)  SDL_RenderFillRect(ren, &left_band);
-    if (right_band.w > 0) SDL_RenderFillRect(ren, &right_band);
+    for (int i = 0; i < band_count; ++i) {
+        SDL_RenderSetClipRect(ren, &bands[i]);
+        SDL_RenderFillRect(ren, &bands[i]);
+    }
 
     SDL_SetRenderDrawColor(ren, 90, 110, 135, 36);
     const int step = 14;
@@ -1465,37 +1775,31 @@ static void draw_full_sensor_hatch_overlay(SDL_Renderer* ren, const SDL_Rect& fu
     const int fy1 = full_rect.y + full_rect.h;
     const int span = full_rect.w + full_rect.h;
 
-    for (int d = -full_rect.h; d <= span; d += step) {
-        double sum_c = (double)fx0 + (double)fy0 + (double)d;
-        double x0 = fx0;
-        double y0 = sum_c - x0;
-        double x1 = fx1;
-        double y1 = sum_c - x1;
+    for (int i = 0; i < band_count; ++i) {
+        SDL_RenderSetClipRect(ren, &bands[i]);
+        for (int d = -full_rect.h; d <= span; d += step) {
+            double sum_c = (double)fx0 + (double)fy0 + (double)d;
+            double x0 = fx0;
+            double y0 = sum_c - x0;
+            double x1 = fx1;
+            double y1 = sum_c - x1;
 
-        if (y0 < fy0) { y0 = fy0; x0 = sum_c - y0; }
-        if (y0 > fy1) { y0 = fy1; x0 = sum_c - y0; }
-        if (y1 < fy0) { y1 = fy0; x1 = sum_c - y1; }
-        if (y1 > fy1) { y1 = fy1; x1 = sum_c - y1; }
+            if (y0 < fy0) { y0 = fy0; x0 = sum_c - y0; }
+            if (y0 > fy1) { y0 = fy1; x0 = sum_c - y0; }
+            if (y1 < fy0) { y1 = fy0; x1 = sum_c - y1; }
+            if (y1 > fy1) { y1 = fy1; x1 = sum_c - y1; }
 
-        if (x0 < fx0 || x0 > fx1 || x1 < fx0 || x1 > fx1) continue;
+            if (x0 < fx0 || x0 > fx1 || x1 < fx0 || x1 > fx1) continue;
 
-        int sx0 = (int)std::llround(x0);
-        int sy0 = (int)std::llround(y0);
-        int sx1 = (int)std::llround(x1);
-        int sy1 = (int)std::llround(y1);
-
-        int cx = (sx0 + sx1) / 2;
-        int cy = (sy0 + sy1) / 2;
-        if (cx >= roi_rect.x && cx < roi_rect.x + roi_rect.w &&
-            cy >= roi_rect.y && cy < roi_rect.y + roi_rect.h) {
-            continue;
+            SDL_RenderDrawLine(ren,
+                               (int)std::llround(x0), (int)std::llround(y0),
+                               (int)std::llround(x1), (int)std::llround(y1));
         }
-        SDL_RenderDrawLine(ren, sx0, sy0, sx1, sy1);
     }
 
+    SDL_RenderSetClipRect(ren, &clip_rect);
     SDL_SetRenderDrawColor(ren, 72, 92, 118, 170);
     SDL_Rect full_outer{ full_rect.x - 1, full_rect.y - 1, full_rect.w + 2, full_rect.h + 2 };
-    SDL_RenderSetClipRect(ren, &clip_rect);
     SDL_RenderDrawRect(ren, &full_outer);
 
     char full_lbl[48];
@@ -1506,6 +1810,7 @@ static void draw_full_sensor_hatch_overlay(SDL_Renderer* ren, const SDL_Rect& fu
                            std::max(clip_rect.y + 4, clip_rect.y + clip_rect.h - FONT10X16_H - 4));
     draw_text(ren, lbl_x, lbl_y, full_lbl, {95, 130, 165, 255}, 1);
 
+    SDL_SetRenderDrawBlendMode(ren, prev_blend);
     SDL_RenderSetClipRect(ren, nullptr);
 }
 
@@ -1629,7 +1934,9 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
         "  Left Drag      Pan full-frame view",
         "  R              Reset pan (zoom stays unchanged)",
         "  Crosshair      Toggle center reticle (+ sensor center in ROI)",
+        "  Clip / G R B   Highlight pre-debayer clipped pixels",
         "  L / S / A      Linear / Stretch / AutoSTF preview",
+        "  Auto WB / RGB  Auto white balance + manual R/G/B sliders",
         "",
         "ROI Controls (zoom & pan never change):",
         "  Right Drag     Select new ROI (replaces old ROI)",
@@ -1644,7 +1951,6 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
         "  Left / Right     Step Exposure by current unit",
         "  RAW Hi / Lo      Switch bit depth",
         "  FITS/FIT.FZ/SER  Format and fpack q (Loss/q16/q8/q4)",
-        "  Prefix           Optional filename prefix (e.g. part1)",
         "  Start / Stop     Async recording with queue monitor",
         "",
         "Keys & Config:",
@@ -1715,7 +2021,7 @@ struct Slider {
         val = from_norm(t);
     }
 
-    void draw(SDL_Renderer* ren) const {
+    void draw(SDL_Renderer* ren, SDL_Color fill_col = {65, 145, 235, 255}) const {
         int cy = track.y + track.h / 2;
         SDL_Rect bar{track.x, cy - 3, track.w, 6};
         SDL_SetRenderDrawColor(ren, 55, 62, 72, 255);
@@ -1724,7 +2030,7 @@ struct Slider {
         double t = to_norm(val);
         int kx = track.x + (int)std::round(t * track.w);
         SDL_Rect fill{track.x, cy - 3, std::max(0, kx - track.x), 6};
-        SDL_SetRenderDrawColor(ren, 65, 145, 235, 255);
+        SDL_SetRenderDrawColor(ren, fill_col.r, fill_col.g, fill_col.b, fill_col.a);
         SDL_RenderFillRect(ren, &fill);
 
         SDL_Rect knob{kx - 6, track.y + 3, 12, track.h - 6};
@@ -1887,6 +2193,11 @@ int main() {
     S.gain.store(init_gain);
     S.exposure_us.store(init_exp);
     S.want_type.store(init_type);
+    S.auto_wb.store(dev.is_color ? cfg.auto_wb : false);
+    S.wb_r.store(cfg.wb_r);
+    S.wb_g.store(cfg.wb_g);
+    S.wb_b.store(cfg.wb_b);
+    S.wb_ver.store(1);
     S.frame_type = init_type;
     S.frame_w = cur_w;
     S.frame_h = cur_h;
@@ -1923,7 +2234,7 @@ int main() {
     const int PANEL_W = 320;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
     SDL_Window* win = SDL_CreateWindow("FastCatch " FASTCATCH_VERSION, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       1280 + PANEL_W, 800, SDL_WINDOW_RESIZABLE);
+                                       1280 + PANEL_W, 860, SDL_WINDOW_RESIZABLE);
     SDL_Renderer* ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : nullptr;
     if (!ren && win) ren = SDL_CreateRenderer(win, -1, 0);
     SDL_Texture* tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h) : nullptr;
@@ -1955,12 +2266,15 @@ int main() {
     bayer_offsets(dev.bayer, rx, ry, bx, by);
 
     std::vector<uint8_t> disp((size_t)MAX_W * MAX_H * 2);
+    std::vector<uint8_t> clip_mask;
+    int clip_w = 0, clip_h = 0;
     std::deque<FrameRingSample> recent_frames;
     const size_t AVG_FRAMES_N = 10;
 
     uint64_t last_seq = 0, last_cap = 0;
     int disp_type = init_type;
     RoiRect disp_roi = init_roi;
+    bool tex_is_full_frame = !disp_roi.active;
     bool have_frame = false;
     auto t_title = std::chrono::steady_clock::now();
     uint64_t shown = 0, last_shown = 0;
@@ -1975,8 +2289,16 @@ int main() {
     int roi_anchor_sy = 0;
     SDL_Rect shift_full_rect{0, 0, 1, 1};
     bool show_crosshair = cfg.show_crosshair;
+    bool show_clip = cfg.show_clip;
+    ClipColor clip_color = (ClipColor)std::clamp(cfg.clip_color, 0, (int)CLIP_COLOR_COUNT - 1);
     bool show_help = false;
     PreviewMode preview_mode = (PreviewMode)std::clamp(cfg.preview_mode, 0, (int)PREV_COUNT - 1);
+
+    RawStretchParams full_stretch_params{};
+    PreviewMode full_stretch_mode = PREV_LINEAR;
+    int full_stretch_type = -1;
+
+    WbGains smooth_wb{cfg.wb_r, cfg.wb_g, cfg.wb_b};
 
     bool selecting_roi = false;
     int roi_drag_start_x = 0, roi_drag_start_y = 0;
@@ -1999,6 +2321,10 @@ int main() {
                     (double)init_gain, false, false };
     TextBox tb_gain{ {0, 0, 105, 24}, std::to_string(init_gain), false };
 
+    Slider sl_wb_r{ {0, 0, 215, 20}, 0.25, 4.0, cfg.wb_r, false, false };
+    Slider sl_wb_g{ {0, 0, 215, 20}, 0.25, 4.0, cfg.wb_g, false, false };
+    Slider sl_wb_b{ {0, 0, 215, 20}, 0.25, 4.0, cfg.wb_b, false, false };
+
     TextBox tb_dir{ {0, 0, 276, 22}, S.out_dir, false };
     TextBox tb_prefix{ {0, 0, 276, 22}, S.file_prefix, false };
     char focal_init[32], pixel_init[32], limit_init[32];
@@ -2015,12 +2341,15 @@ int main() {
 
     SDL_Rect btn_exp_range[EXP_RANGE_COUNT]{};
     SDL_Rect btn_hi{}, btn_lo{};
+    SDL_Rect btn_auto_wb{}, btn_wb_reset{};
+    int wb_header_y = 0;
     SDL_Rect rec_box{};
     SDL_Rect btn_fits{}, btn_fz{}, btn_ser{};
     SDL_Rect btn_q_loss{}, btn_q_16{}, btn_q_8{}, btn_q_4{};
     SDL_Rect btn_stop_frames{}, btn_stop_sec{};
     SDL_Rect btn_start{}, btn_stop{};
     SDL_Rect btn_crosshair{};
+    SDL_Rect btn_clip{}, btn_clip_g{}, btn_clip_r{}, btn_clip_b{};
     SDL_Rect btn_prev_l{}, btn_prev_s{}, btn_prev_a{};
     int prev_label_x = 0;
     int prev_label_y = 0;
@@ -2050,7 +2379,13 @@ int main() {
             out_cfg.roi_active = S.active_roi.active;
         }
         out_cfg.show_crosshair = show_crosshair;
+        out_cfg.show_clip = show_clip;
+        out_cfg.clip_color = (int)clip_color;
         out_cfg.preview_mode = (int)preview_mode;
+        out_cfg.auto_wb = S.auto_wb.load();
+        out_cfg.wb_r = S.wb_r.load();
+        out_cfg.wb_g = S.wb_g.load();
+        out_cfg.wb_b = S.wb_b.load();
         out_cfg.zoom = zoom;
         out_cfg.pan_x = pan_x;
         out_cfg.pan_y = pan_y;
@@ -2085,7 +2420,7 @@ int main() {
         return SDL_Rect{ x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0) };
     };
 
-    auto apply_roi = [&](const RoiRect& next_roi, bool persist = true) {
+    auto apply_roi = [&](const RoiRect& next_roi) {
         {
             std::lock_guard<std::mutex> lk(S.cfg_m);
             S.active_roi = next_roi;
@@ -2099,8 +2434,12 @@ int main() {
         double cap_z = max_zoom_for_roi(next_roi.active);
         if (zoom > cap_z) zoom = cap_z;
         recent_frames.clear();
+        clip_mask.clear();
+        clip_w = 0;
+        clip_h = 0;
+        tex_is_full_frame = false;
+        S.roi_drop_frames.store(1);
         S.roi_ver.fetch_add(1);
-        if (persist) save_current_config();
     };
 
     auto refresh_exp_textbox = [&](long exp_us) {
@@ -2148,6 +2487,21 @@ int main() {
         S.gain.store(v);
         sl_gain.val = (double)v;
         if (!tb_gain.active) tb_gain.text = std::to_string(v);
+    };
+
+    auto apply_manual_wb = [&](double r, double g, double b) {
+        r = std::clamp(r, 0.25, 4.0);
+        g = std::clamp(g, 0.25, 4.0);
+        b = std::clamp(b, 0.25, 4.0);
+        S.auto_wb.store(false);
+        S.wb_r.store(r);
+        S.wb_g.store(g);
+        S.wb_b.store(b);
+        smooth_wb = {r, g, b};
+        sl_wb_r.val = r;
+        sl_wb_g.val = g;
+        sl_wb_b.val = b;
+        S.wb_ver.fetch_add(1);
     };
 
     auto commit_textbox = [&](TextBox& tb) {
@@ -2250,79 +2604,95 @@ int main() {
         const char* prev_lbl = "Preview type";
         int prev_lbl_w = (int)std::strlen(prev_lbl) * (FONT10X16_W + 1);
         prev_label_x = std::max(px + 2, btn_prev_a.x + sq - prev_lbl_w);
-        y += 42;
-
-        y += 18;
-        const int gap = 4;
-        const int w3 = (296 - gap * 2) / 3;
-        btn_exp_range[0] = { px,                  y, w3, 22 };
-        btn_exp_range[1] = { px + w3 + gap,       y, w3, 22 };
-        btn_exp_range[2] = { px + (w3 + gap) * 2, y, 296 - (w3 + gap) * 2, 22 };
-        y += 25;
-        const int w2 = (296 - gap) / 2;
-        btn_exp_range[3] = { px,            y, w2, 22 };
-        btn_exp_range[4] = { px + w2 + gap, y, 296 - (w2 + gap), 22 };
-        y += 25;
-
-        sl_exp.track = { px,       y, 185, 22 };
-        tb_exp.rect  = { px + 191, y, 105, 22 };
-        y += 30;
-
-        y += 18;
-        sl_gain.track = { px,       y, 185, 22 };
-        tb_gain.rect  = { px + 191, y, 105, 22 };
         y += 32;
 
-        y += 18;
-        btn_hi = { px,       y, 144, 26 };
-        btn_lo = { px + 152, y, 144, 26 };
-        y += 36;
+        const int clip_sq = 24;
+        const int clip_gap = 4;
+        btn_clip   = { px, y, 86, clip_sq };
+        btn_clip_g = { px + 296 - (clip_sq * 3 + clip_gap * 2),                   y, clip_sq, clip_sq };
+        btn_clip_r = { px + 296 - (clip_sq * 3 + clip_gap * 2) + clip_sq + clip_gap, y, clip_sq, clip_sq };
+        btn_clip_b = { px + 296 - (clip_sq * 3 + clip_gap * 2) + (clip_sq + clip_gap) * 2, y, clip_sq, clip_sq };
+        y += 34;
+
+        y += 16;
+        const int gap = 4;
+        const int w3 = (296 - gap * 2) / 3;
+        btn_exp_range[0] = { px,                  y, w3, 21 };
+        btn_exp_range[1] = { px + w3 + gap,       y, w3, 21 };
+        btn_exp_range[2] = { px + (w3 + gap) * 2, y, 296 - (w3 + gap) * 2, 21 };
+        y += 23;
+        const int w2 = (296 - gap) / 2;
+        btn_exp_range[3] = { px,            y, w2, 21 };
+        btn_exp_range[4] = { px + w2 + gap, y, 296 - (w2 + gap), 21 };
+        y += 23;
+
+        sl_exp.track = { px,       y, 185, 20 };
+        tb_exp.rect  = { px + 191, y, 105, 20 };
+        y += 28;
+
+        y += 16;
+        sl_gain.track = { px,       y, 185, 20 };
+        tb_gain.rect  = { px + 191, y, 105, 20 };
+        y += 28;
+
+        y += 16;
+        btn_hi = { px,       y, 144, 24 };
+        btn_lo = { px + 152, y, 144, 24 };
+        y += 32;
+
+        wb_header_y = y;
+        btn_auto_wb  = { px + 132, y - 2, 92, 21 };
+        btn_wb_reset = { px + 228, y - 2, 68, 21 };
+        y += 22;
+        sl_wb_r.track = { px + 22, y, 215, 18 }; y += 21;
+        sl_wb_g.track = { px + 22, y, 215, 18 }; y += 21;
+        sl_wb_b.track = { px + 22, y, 215, 18 }; y += 26;
 
         int box_x = px;
         int box_w = 296;
         int box_top = y;
-        int iy = box_top + 36;
+        int iy = box_top + 42;
 
-        btn_fits = { box_x + 10,  iy, 88, 25 };
-        btn_fz   = { box_x + 104, iy, 88, 25 };
-        btn_ser  = { box_x + 198, iy, 88, 25 };
-        iy += 30;
+        btn_fits = { box_x + 10,  iy, 88, 24 };
+        btn_fz   = { box_x + 104, iy, 88, 24 };
+        btn_ser  = { box_x + 198, iy, 88, 24 };
+        iy += 28;
 
         const int q_gap = 4;
         const int q_w = (276 - q_gap * 3) / 4;
-        btn_q_loss = { box_x + 10,                     iy, q_w, 22 };
-        btn_q_16   = { box_x + 10 + (q_w + q_gap),     iy, q_w, 22 };
-        btn_q_8    = { box_x + 10 + (q_w + q_gap) * 2, iy, q_w, 22 };
-        btn_q_4    = { box_x + 10 + (q_w + q_gap) * 3, iy, 276 - (q_w + q_gap) * 3, 22 };
-        iy += 40;
+        btn_q_loss = { box_x + 10,                     iy, q_w, 21 };
+        btn_q_16   = { box_x + 10 + (q_w + q_gap),     iy, q_w, 21 };
+        btn_q_8    = { box_x + 10 + (q_w + q_gap) * 2, iy, q_w, 21 };
+        btn_q_4    = { box_x + 10 + (q_w + q_gap) * 3, iy, 276 - (q_w + q_gap) * 3, 21 };
+        iy += 45;
 
-        tb_dir.rect = { box_x + 10, iy, box_w - 20, 22 };
-        iy += 42;
+        tb_dir.rect = { box_x + 10, iy, box_w - 20, 21 };
+        iy += 47;
 
-        tb_prefix.rect = { box_x + 10, iy, box_w - 20, 22 };
-        iy += 42;
+        tb_prefix.rect = { box_x + 10, iy, box_w - 20, 21 };
+        iy += 47;
 
-        tb_focal.rect = { box_x + 10,        iy, 134, 22 };
-        tb_pixel.rect = { box_x + 152,       iy, 134, 22 };
-        iy += 44;
+        tb_focal.rect = { box_x + 10,        iy, 134, 21 };
+        tb_pixel.rect = { box_x + 152,       iy, 134, 21 };
+        iy += 49;
 
-        btn_stop_frames = { box_x + 10,  iy, 72,  24 };
-        btn_stop_sec    = { box_x + 86,  iy, 68,  24 };
-        tb_limit.rect   = { box_x + 160, iy, 126, 24 };
-        iy += 32;
+        btn_stop_frames = { box_x + 10,  iy, 72,  23 };
+        btn_stop_sec    = { box_x + 86,  iy, 68,  23 };
+        tb_limit.rect   = { box_x + 160, iy, 126, 23 };
+        iy += 30;
 
-        btn_start = { box_x + 10,  iy, 134, 29 };
-        btn_stop  = { box_x + 152, iy, 134, 29 };
-        iy += 37;
+        btn_start = { box_x + 10,  iy, 134, 28 };
+        btn_stop  = { box_x + 152, iy, 134, 28 };
+        iy += 34;
 
         rec_box = { box_x, box_top, box_w, iy - box_top };
 
-        const int exit_sz = 52;
-        int exit_y = std::max(rec_box.y + rec_box.h + 106, win_h - exit_sz - 24);
+        const int exit_sz = 48;
+        int exit_y = std::max(rec_box.y + rec_box.h + 72, win_h - exit_sz - 14);
         btn_exit = { win_w - PANEL_W / 2 - exit_sz / 2, exit_y, exit_sz, exit_sz };
 
-        const int help_h = 28;
-        int info_end_y = rec_box.y + rec_box.h + 66;
+        const int help_h = 26;
+        int info_end_y = rec_box.y + rec_box.h + 56;
         int help_y = std::max(info_end_y, (info_end_y + btn_exit.y - help_h) / 2);
         btn_help = { px, help_y, 296, help_h };
     };
@@ -2340,12 +2710,12 @@ int main() {
         RoiRect final_roi = roi_drag_pending;
         final_roi.active = (final_roi.x > 0 || final_roi.y > 0 ||
                             final_roi.w < MAX_W || final_roi.h < MAX_H);
-        apply_roi(final_roi, true);
+        apply_roi(final_roi);
     };
 
     auto cancel_roi_shift = [&]() {
         shifting_roi = false;
-        apply_roi(roi_drag_start, true);
+        apply_roi(roi_drag_start);
     };
 
     char hi_label[32], lo_label[32];
@@ -2354,7 +2724,7 @@ int main() {
 
     bool run = true;
     while (run) {
-        int win_w = 1280 + PANEL_W, win_h = 800;
+        int win_w = 1280 + PANEL_W, win_h = 860;
         SDL_GetWindowSize(win, &win_w, &win_h);
         int view_w = std::max(200, win_w - PANEL_W);
         int view_h = std::max(200, win_h);
@@ -2453,19 +2823,35 @@ int main() {
                         continue;
                     }
                     if (point_in(mx, my, btn_crosshair)) { show_crosshair = !show_crosshair; continue; }
+                    if (point_in(mx, my, btn_clip)) {
+                        show_clip = !show_clip;
+                        continue;
+                    }
+                    if (point_in(mx, my, btn_clip_g)) {
+                        clip_color = CLIP_GREEN;
+                        show_clip = true;
+                        continue;
+                    }
+                    if (point_in(mx, my, btn_clip_r)) {
+                        clip_color = CLIP_RED;
+                        show_clip = true;
+                        continue;
+                    }
+                    if (point_in(mx, my, btn_clip_b)) {
+                        clip_color = CLIP_BLUE;
+                        show_clip = true;
+                        continue;
+                    }
                     if (point_in(mx, my, btn_prev_l)) {
                         preview_mode = PREV_LINEAR;
-                        save_current_config();
                         continue;
                     }
                     if (point_in(mx, my, btn_prev_s)) {
                         preview_mode = PREV_STRETCH;
-                        save_current_config();
                         continue;
                     }
                     if (point_in(mx, my, btn_prev_a)) {
                         preview_mode = PREV_AUTO_STF;
-                        save_current_config();
                         continue;
                     }
                     if (point_in(mx, my, btn_exit)) {
@@ -2506,6 +2892,24 @@ int main() {
                         sl_gain.dragging = true;
                         sl_gain.set_from_mouse_x(mx);
                         apply_gain((long)std::llround(sl_gain.val));
+                    } else if (dev.is_color && point_in(mx, my, btn_auto_wb)) {
+                        bool next_awb = !S.auto_wb.load();
+                        S.auto_wb.store(next_awb);
+                        S.wb_ver.fetch_add(1);
+                    } else if (dev.is_color && point_in(mx, my, btn_wb_reset)) {
+                        apply_manual_wb(1.0, 1.0, 1.0);
+                    } else if (dev.is_color && point_in(mx, my, sl_wb_r.track)) {
+                        sl_wb_r.dragging = true;
+                        sl_wb_r.set_from_mouse_x(mx);
+                        apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
+                    } else if (dev.is_color && point_in(mx, my, sl_wb_g.track)) {
+                        sl_wb_g.dragging = true;
+                        sl_wb_g.set_from_mouse_x(mx);
+                        apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
+                    } else if (dev.is_color && point_in(mx, my, sl_wb_b.track)) {
+                        sl_wb_b.dragging = true;
+                        sl_wb_b.set_from_mouse_x(mx);
+                        apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
                     } else if (point_in(mx, my, btn_hi)) {
                         S.want_type.store(dev.high_raw_type);
                     } else if (point_in(mx, my, btn_lo)) {
@@ -2551,7 +2955,6 @@ int main() {
                         } else {
                             try { S.target_seconds.store(std::max(0.1, std::stod(tb_limit.text))); } catch (...) {}
                         }
-                        save_current_config();
                         S.rec_stop_req.store(false);
                         S.rec_saved.store(0);
                         S.rec_dropped.store(0);
@@ -2561,7 +2964,6 @@ int main() {
                         S.rec_active.store(true);
                     } else if (point_in(mx, my, btn_stop)) {
                         S.rec_stop_req.store(true);
-                        save_current_config();
                     } else if (mx < view_w) {
                         if (show_help) {
                             show_help = false;
@@ -2571,7 +2973,7 @@ int main() {
                             selecting_roi = false;
                             shifting_roi = false;
                             panning = false;
-                            apply_roi(RoiRect{0, 0, MAX_W, MAX_H, false}, true);
+                            apply_roi(RoiRect{0, 0, MAX_W, MAX_H, false});
                         } else if ((SDL_GetModState() & KMOD_CTRL) != 0) {
                             RoiRect cur_roi{};
                             {
@@ -2587,7 +2989,8 @@ int main() {
                                 roi_anchor_sy = sy;
                                 shift_full_rect = compute_full_rect(view_w, view_h);
                                 shifting_roi = true;
-                                apply_roi(RoiRect{0, 0, MAX_W, MAX_H, false}, false);
+                                tex_is_full_frame = false;
+                                apply_roi(RoiRect{0, 0, MAX_W, MAX_H, false});
                                 {
                                     std::lock_guard<std::mutex> lk(S.cfg_m);
                                     S.status_msg = "Move ROI @" + std::to_string(cur_roi.x) + "," + std::to_string(cur_roi.y);
@@ -2603,6 +3006,7 @@ int main() {
             if (e.type == SDL_MOUSEBUTTONUP) {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     sl_exp.dragging = false; sl_gain.dragging = false; panning = false;
+                    sl_wb_r.dragging = false; sl_wb_g.dragging = false; sl_wb_b.dragging = false;
                     if (shifting_roi) {
                         commit_roi_shift();
                     }
@@ -2619,7 +3023,7 @@ int main() {
                         RoiRect next_roi = normalize_roi(sx0, sy0, sx1, sy1, MAX_W, MAX_H,
                                                          dev.roi_step_x, dev.roi_step_w, dev.roi_step_h);
                         if (next_roi.active) {
-                            apply_roi(next_roi, true);
+                            apply_roi(next_roi);
                         }
                     }
                 }
@@ -2636,6 +3040,11 @@ int main() {
                 } else if (sl_gain.dragging) {
                     sl_gain.set_from_mouse_x(mx);
                     apply_gain((long)std::llround(sl_gain.val));
+                } else if (sl_wb_r.dragging || sl_wb_g.dragging || sl_wb_b.dragging) {
+                    if (sl_wb_r.dragging) sl_wb_r.set_from_mouse_x(mx);
+                    if (sl_wb_g.dragging) sl_wb_g.set_from_mouse_x(mx);
+                    if (sl_wb_b.dragging) sl_wb_b.set_from_mouse_x(mx);
+                    apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
                 } else if (shifting_roi) {
                     int dw = std::max(1, shift_full_rect.w);
                     int dh = std::max(1, shift_full_rect.h);
@@ -2733,25 +3142,88 @@ int main() {
                 recent_frames.push_back(std::move(smp));
                 while (recent_frames.size() > AVG_FRAMES_N) recent_frames.pop_front();
 
-                void* pixels = nullptr; int pitch = 0;
-                if (SDL_LockTexture(tex, nullptr, &pixels, &pitch) == 0 && pixels) {
+                WbGains wb_now{S.wb_r.load(), S.wb_g.load(), S.wb_b.load()};
+                if (dev.is_color && S.auto_wb.load()) {
+                    WbGains target_wb{1.0, 1.0, 1.0};
                     if (disp_type == CAM_FMT_RAW8) {
-                        RawStretchParams sp = (preview_mode == PREV_LINEAR)
-                            ? RawStretchParams{}
-                            : compute_raw_stretch_params<uint8_t>(disp.data(), cur_w, cur_h, 8, preview_mode);
-                        process_half_frame<uint8_t>(disp.data(), cur_w, cur_h, 0, rx, ry, bx, by,
-                                                  dev.is_color, preview_mode, sp, (uint8_t*)pixels, pitch);
+                        target_wb = compute_auto_wb_gains<uint8_t>(disp.data(), cur_w, cur_h, rx, ry, bx, by, 255.0);
                     } else {
                         int bits = type_bits(disp_type);
-                        int shift = std::max(0, bits - 8);
-                        const uint16_t* src16 = (const uint16_t*)disp.data();
-                        RawStretchParams sp = (preview_mode == PREV_LINEAR)
-                            ? RawStretchParams{}
-                            : compute_raw_stretch_params<uint16_t>(src16, cur_w, cur_h, bits, preview_mode);
-                        process_half_frame<uint16_t>(src16, cur_w, cur_h, shift, rx, ry, bx, by,
-                                                   dev.is_color, preview_mode, sp, (uint8_t*)pixels, pitch);
+                        double max_adu = (double)((1u << std::clamp(bits, 1, 16)) - 1u);
+                        target_wb = compute_auto_wb_gains<const uint16_t>((const uint16_t*)disp.data(),
+                                                                          cur_w, cur_h, rx, ry, bx, by, max_adu);
+                    }
+                    constexpr double alpha = 0.25;
+                    smooth_wb.r = smooth_wb.r + alpha * (target_wb.r - smooth_wb.r);
+                    smooth_wb.g = smooth_wb.g + alpha * (target_wb.g - smooth_wb.g);
+                    smooth_wb.b = smooth_wb.b + alpha * (target_wb.b - smooth_wb.b);
+                    wb_now = smooth_wb;
+                    S.wb_r.store(wb_now.r);
+                    S.wb_g.store(wb_now.g);
+                    S.wb_b.store(wb_now.b);
+                    if (!sl_wb_r.dragging) sl_wb_r.val = wb_now.r;
+                    if (!sl_wb_g.dragging) sl_wb_g.val = wb_now.g;
+                    if (!sl_wb_b.dragging) sl_wb_b.val = wb_now.b;
+                }
+
+                void* pixels = nullptr; int pitch = 0;
+                if (SDL_LockTexture(tex, nullptr, &pixels, &pitch) == 0 && pixels) {
+                    RawStretchParams sp{};
+                    if (preview_mode != PREV_LINEAR) {
+                        if (disp_type == CAM_FMT_RAW8) {
+                            RawStretchParams computed = compute_raw_stretch_params<uint8_t>(disp.data(), cur_w, cur_h, 8, preview_mode);
+                            if (!disp_roi.active) {
+                                full_stretch_params = computed;
+                                full_stretch_mode = preview_mode;
+                                full_stretch_type = disp_type;
+                                sp = computed;
+                            } else if (full_stretch_params.valid && full_stretch_mode == preview_mode && full_stretch_type == disp_type) {
+                                sp = full_stretch_params;
+                            } else {
+                                sp = computed;
+                            }
+                            process_half_frame<uint8_t>(disp.data(), cur_w, cur_h, 8, 0, rx, ry, bx, by,
+                                                      dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
+                                                      clip_mask, clip_w, clip_h);
+                        } else {
+                            int bits = type_bits(disp_type);
+                            int shift = std::max(0, bits - 8);
+                            const uint16_t* src16 = (const uint16_t*)disp.data();
+                            RawStretchParams computed = compute_raw_stretch_params<uint16_t>(src16, cur_w, cur_h, bits, preview_mode);
+                            if (!disp_roi.active) {
+                                full_stretch_params = computed;
+                                full_stretch_mode = preview_mode;
+                                full_stretch_type = disp_type;
+                                sp = computed;
+                            } else if (full_stretch_params.valid && full_stretch_mode == preview_mode && full_stretch_type == disp_type) {
+                                sp = full_stretch_params;
+                            } else {
+                                sp = computed;
+                            }
+                            process_half_frame<uint16_t>(src16, cur_w, cur_h, bits, shift, rx, ry, bx, by,
+                                                       dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
+                                                       clip_mask, clip_w, clip_h);
+                        }
+                    } else {
+                        if (disp_type == CAM_FMT_RAW8) {
+                            process_half_frame<uint8_t>(disp.data(), cur_w, cur_h, 8, 0, rx, ry, bx, by,
+                                                      dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
+                                                      clip_mask, clip_w, clip_h);
+                        } else {
+                            int bits = type_bits(disp_type);
+                            int shift = std::max(0, bits - 8);
+                            const uint16_t* src16 = (const uint16_t*)disp.data();
+                            process_half_frame<uint16_t>(src16, cur_w, cur_h, bits, shift, rx, ry, bx, by,
+                                                       dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
+                                                       clip_mask, clip_w, clip_h);
+                        }
                     }
                     SDL_UnlockTexture(tex);
+                    const int expected_full_w = std::max(1, MAX_W / 2);
+                    const int expected_full_h = std::max(1, MAX_H / 2);
+                    tex_is_full_frame = (!disp_roi.active &&
+                                         tex_w == expected_full_w &&
+                                         tex_h == expected_full_h);
                 }
             }
             ++shown;
@@ -2776,7 +3248,19 @@ int main() {
 
         SDL_Rect dst_rect = full_rect;
         if (shifting_roi) {
-            if (tex) SDL_RenderCopy(ren, tex, nullptr, &full_rect);
+            if (tex && tex_is_full_frame) {
+                SDL_RenderCopy(ren, tex, nullptr, &full_rect);
+                if (show_clip) {
+                    draw_clip_overlay(ren, clip_mask, clip_w, clip_h, full_rect, clip, clip_color);
+                }
+            } else if (tex) {
+                SDL_Rect old_roi_scr = roi_subrect_in_full(roi_drag_start, full_rect);
+                if (old_roi_scr.w > 0 && old_roi_scr.h > 0) {
+                    SDL_SetTextureColorMod(tex, 110, 120, 135);
+                    SDL_RenderCopy(ren, tex, nullptr, &old_roi_scr);
+                    SDL_SetTextureColorMod(tex, 255, 255, 255);
+                }
+            }
             SDL_Rect roi_scr = roi_subrect_in_full(roi_drag_pending, full_rect);
             draw_full_sensor_hatch_overlay(ren, full_rect, roi_scr, MAX_W, MAX_H, clip);
             draw_frame_border_and_dims(ren, full_rect, MAX_W, MAX_H, clip);
@@ -2788,18 +3272,18 @@ int main() {
             dst_rect = roi_scr;
         } else if (active_roi_snap.active) {
             SDL_Rect roi_scr = roi_subrect_in_full(active_roi_snap, full_rect);
+            bool roi_matched = (disp_roi.active &&
+                                disp_roi.w == active_roi_snap.w &&
+                                disp_roi.h == active_roi_snap.h);
             if (tex) {
-                if (disp_roi.active && disp_roi.w == active_roi_snap.w && disp_roi.h == active_roi_snap.h) {
+                if (roi_matched) {
                     SDL_RenderCopy(ren, tex, nullptr, &roi_scr);
-                } else {
-                    SDL_Rect src_sub{
-                        (int)std::llround(((double)active_roi_snap.x / MAX_W) * tex_w),
-                        (int)std::llround(((double)active_roi_snap.y / MAX_H) * tex_h),
-                        std::max(1, (int)std::llround(((double)active_roi_snap.w / MAX_W) * tex_w)),
-                        std::max(1, (int)std::llround(((double)active_roi_snap.h / MAX_H) * tex_h))
-                    };
-                    SDL_RenderCopy(ren, tex, &src_sub, &roi_scr);
+                } else if (tex_is_full_frame) {
+                    SDL_RenderCopy(ren, tex, nullptr, &full_rect);
                 }
+            }
+            if (show_clip && roi_matched) {
+                draw_clip_overlay(ren, clip_mask, clip_w, clip_h, roi_scr, clip, clip_color);
             }
             draw_full_sensor_hatch_overlay(ren, full_rect, roi_scr, MAX_W, MAX_H, clip);
             draw_frame_border_and_dims(ren, roi_scr, active_roi_snap.w, active_roi_snap.h, clip);
@@ -2810,6 +3294,7 @@ int main() {
             dst_rect = roi_scr;
         } else {
             if (tex) SDL_RenderCopy(ren, tex, nullptr, &full_rect);
+            if (show_clip) draw_clip_overlay(ren, clip_mask, clip_w, clip_h, full_rect, clip, clip_color);
             draw_frame_border_and_dims(ren, full_rect, MAX_W, MAX_H, clip);
             if (show_crosshair) draw_center_crosshair(ren, full_rect, clip);
             dst_rect = full_rect;
@@ -2850,6 +3335,11 @@ int main() {
         draw_button(ren, btn_prev_s, "S", preview_mode == PREV_STRETCH,  {135, 95, 195, 255});
         draw_button(ren, btn_prev_a, "A", preview_mode == PREV_AUTO_STF, {55, 145, 110, 255});
 
+        draw_button(ren, btn_clip, "Clip", show_clip, {165, 95, 35, 255});
+        draw_button(ren, btn_clip_g, "G", clip_color == CLIP_GREEN, {25, 155, 65, 255});
+        draw_button(ren, btn_clip_r, "R", clip_color == CLIP_RED,   {185, 40, 45, 255});
+        draw_button(ren, btn_clip_b, "B", clip_color == CLIP_BLUE,  {35, 105, 205, 255});
+
         char exp_hdr[48];
         std::snprintf(exp_hdr, sizeof(exp_hdr), "Exposure (%s):", EXP_RANGES[(int)cur_exp_range].unit_suffix);
         draw_text(ren, px, btn_exp_range[0].y - 17, exp_hdr);
@@ -2866,13 +3356,34 @@ int main() {
         draw_button(ren, btn_hi, hi_label, wt_now == dev.high_raw_type);
         draw_button(ren, btn_lo, lo_label, wt_now == dev.low_raw_type);
 
+        bool awb_now = S.auto_wb.load();
+        draw_text(ren, px, wb_header_y, "White Bal:", dev.is_color ? SDL_Color{215, 225, 235, 255} : SDL_Color{105, 114, 126, 255});
+        draw_button(ren, btn_auto_wb, "Auto WB", awb_now, {55, 145, 110, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, dev.is_color);
+        draw_button(ren, btn_wb_reset, "1.0", false, {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, dev.is_color);
+
+        char wb_lbl[32];
+        draw_text(ren, px, sl_wb_r.track.y + 1, "R", {235, 95, 95, 255});
+        sl_wb_r.draw(ren, dev.is_color ? SDL_Color{195, 65, 65, 255} : SDL_Color{60, 66, 74, 255});
+        std::snprintf(wb_lbl, sizeof(wb_lbl), "%.2f", sl_wb_r.val);
+        draw_text(ren, sl_wb_r.track.x + sl_wb_r.track.w + 6, sl_wb_r.track.y + 1, wb_lbl, {220, 225, 230, 255});
+
+        draw_text(ren, px, sl_wb_g.track.y + 1, "G", {95, 225, 115, 255});
+        sl_wb_g.draw(ren, dev.is_color ? SDL_Color{65, 175, 85, 255} : SDL_Color{60, 66, 74, 255});
+        std::snprintf(wb_lbl, sizeof(wb_lbl), "%.2f", sl_wb_g.val);
+        draw_text(ren, sl_wb_g.track.x + sl_wb_g.track.w + 6, sl_wb_g.track.y + 1, wb_lbl, {220, 225, 230, 255});
+
+        draw_text(ren, px, sl_wb_b.track.y + 1, "B", {95, 155, 245, 255});
+        sl_wb_b.draw(ren, dev.is_color ? SDL_Color{65, 125, 215, 255} : SDL_Color{60, 66, 74, 255});
+        std::snprintf(wb_lbl, sizeof(wb_lbl), "%.2f", sl_wb_b.val);
+        draw_text(ren, sl_wb_b.track.x + sl_wb_b.track.w + 6, sl_wb_b.track.y + 1, wb_lbl, {220, 225, 230, 255});
+
         SDL_SetRenderDrawColor(ren, 27, 32, 40, 255);
         SDL_RenderFillRect(ren, &rec_box);
         SDL_SetRenderDrawColor(ren, 74, 88, 108, 255);
         SDL_RenderDrawRect(ren, &rec_box);
         draw_text(ren, rec_box.x + 10, rec_box.y + 6, "Recording", {185, 210, 235, 255});
 
-        draw_text(ren, btn_fits.x, btn_fits.y - 17, "Format:");
+        draw_text(ren, btn_fits.x, btn_fits.y - 18, "Format:");
         int fmt_now = S.rec_format.load();
         bool is_fz_now = (fmt_now == REC_FIT_FZ);
         draw_button(ren, btn_fits, "FITS",   fmt_now == REC_FITS);
@@ -2885,7 +3396,7 @@ int main() {
         draw_button(ren, btn_q_8,    "q8",   fq_now == 8,  {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, is_fz_now);
         draw_button(ren, btn_q_4,    "q4",   fq_now == 4,  {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, is_fz_now);
 
-        draw_text(ren, tb_dir.rect.x, tb_dir.rect.y - 17, "Save Dir:");
+        draw_text(ren, tb_dir.rect.x, tb_dir.rect.y - 19, "Save Dir:");
         double free_gb = S.free_space_gb.load();
         char free_lbl[32];
         SDL_Color free_col{165, 205, 235, 255};
@@ -2897,17 +3408,17 @@ int main() {
             std::snprintf(free_lbl, sizeof(free_lbl), "n/a");
         }
         int free_x = tb_dir.rect.x + tb_dir.rect.w - (int)std::strlen(free_lbl) * (FONT10X16_W + 1);
-        draw_text(ren, free_x, tb_dir.rect.y - 17, free_lbl, free_col);
+        draw_text(ren, free_x, tb_dir.rect.y - 19, free_lbl, free_col);
         tb_dir.draw(ren);
 
-        draw_text(ren, tb_prefix.rect.x, tb_prefix.rect.y - 17, "Prefix:");
+        draw_text(ren, tb_prefix.rect.x, tb_prefix.rect.y - 19, "Prefix:");
         tb_prefix.draw(ren);
 
-        draw_text(ren, tb_focal.rect.x, tb_focal.rect.y - 17, "Focal (mm):");
-        draw_text(ren, tb_pixel.rect.x, tb_pixel.rect.y - 17, "Pixel (um):");
+        draw_text(ren, tb_focal.rect.x, tb_focal.rect.y - 19, "Focal (mm):");
+        draw_text(ren, tb_pixel.rect.x, tb_pixel.rect.y - 19, "Pixel (um):");
         tb_focal.draw(ren); tb_pixel.draw(ren);
 
-        draw_text(ren, btn_stop_frames.x, btn_stop_frames.y - 17, "Stop By:");
+        draw_text(ren, btn_stop_frames.x, btn_stop_frames.y - 19, "Stop By:");
         int sm_now = S.stop_mode.load();
         draw_button(ren, btn_stop_frames, "Frames", sm_now == STOP_FRAMES);
         draw_button(ren, btn_stop_sec,    "Sec",    sm_now == STOP_SECONDS);
@@ -2982,10 +3493,10 @@ int main() {
 
             char title[420];
             std::snprintf(title, sizeof title,
-                          "FastCatch %s | %s | %dx%d | gain %ld | exp %.1f ms | cam %.1f fps (max %.1f fps) | disp %.1f fps | "
+                          "FastCatch %s | %s | gain %ld | exp %.1f ms | cam %.1f fps (max %.1f fps) | disp %.1f fps | "
                           "zoom %.2fx | mean %u max %u | %s",
                           FASTCATCH_VERSION, dev.model_name.c_str(),
-                          cur_w, cur_h, S.gain.load(), exp_now / 1000.0,
+                          S.gain.load(), exp_now / 1000.0,
                           cam_fps, max_fps, (shown - last_shown) / dt, zoom, mean, mx, px_info);
             SDL_SetWindowTitle(win, title);
             last_cap = cap_now; last_shown = shown; t_title = now;
