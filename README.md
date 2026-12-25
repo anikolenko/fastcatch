@@ -4,7 +4,6 @@ Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on 
 
 Version: **2026.12.18**
 
-
 ![FastCatch main window](docs/screenshot.png)
 
 ## Features
@@ -25,6 +24,8 @@ sudo apt install build-essential libsdl2-dev libusb-1.0-0-dev libcfitsio-bin lib
 `libcfitsio-bin` provides `fpack` and is only needed for FIT.FZ.
 
 SDKs:
+
+The camera SDKs are not included in this repository. Download them from the vendors (ZWO, Svbony).
 
 - Svbony: headers in `./SVBCameraSDK/include`, library `./SVBCameraSDK/lib/x64/libSVBCameraSDK.so`.
 - ZWO: `ASICamera2.h` in `/usr/include/libasi` (or on the default include path) and `libASICamera2` installed system-wide.
@@ -139,5 +140,12 @@ WB is stored as `auto_wb`, `wb_hw_r`, `wb_hw_g`, `wb_hw_b`.
 | `meteor_pre_roll.h` | Pre-roll ring buffer |
 | `avi_writer.h` | AVI writer |
 | `font10x16.h` | Bitmap font |
+| `docs/` | Screenshot |
+| `LICENSE` | MIT License |
 
 To add a camera vendor: implement `ICameraBackend`, add the source and libraries to the `Makefile`, and add its cameras to the list in `main()`.
+
+## License
+
+FastCatch is released under the MIT License, see [LICENSE](LICENSE).
+The camera SDKs (ZWO, Svbony) are not covered by it and remain under their vendors' terms.
