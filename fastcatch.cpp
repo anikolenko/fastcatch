@@ -3,20 +3,30 @@
 //
 // Build (or use `make`):
 //   g++ -O3 -march=native -ffast-math -std=c++17
-//       fastcatch.cpp svbony_backend.cpp
+//       fastcatch.cpp svbony_backend.cpp zwo_backend.cpp meteor_detector.cpp
 //       ./SVBCameraSDK/lib/x64/libSVBCameraSDK.so
+//       -lASICamera2
 //       /lib/x86_64-linux-gnu/libusb-1.0.so
 //       -o FastCatch
-//       -I. -I./SVBCameraSDK/include
+//       -I. -I./SVBCameraSDK/include -I/usr/include/libasi
 //       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.8"
+#define FASTCATCH_VERSION "2026.12.18"
 
 #include <SDL2/SDL.h>
 #include "camera_backend.h"
+#ifndef FASTCATCH_NO_SVB
 #include "svbony_backend.h"
+#endif
+#ifndef FASTCATCH_NO_ZWO
+#include "zwo_backend.h"
+#endif
 #include "font10x16.h"
+#include "meteor_detector.h"
+#include "meteor_pre_roll.h"
+#include "meteor_worker.h"
+#include "avi_writer.h"
 
 #include <algorithm>
 #include <array>
@@ -44,6 +54,14 @@ namespace fs = std::filesystem;
 // ============================================================================
 // 10x16 bitmap font rendering (no horizontal flip)
 // ============================================================================
+
+static int measure_text_width(const char* s, int scale = 1) {
+    if (!s || scale < 1) return 0;
+    size_t len = std::strlen(s);
+    if (len == 0) return 0;
+    const int adv_x = (FONT10X16_W + 1) * scale;
+    return (int)len * adv_x - scale;
+}
 
 static void draw_text(SDL_Renderer* ren, int x, int y, const char* s,
                       SDL_Color col = {225, 230, 236, 255}, int scale = 1) {
@@ -96,6 +114,68 @@ static void draw_text(SDL_Renderer* ren, int x, int y, const char* s,
     if (!rects.empty()) {
         SDL_RenderFillRects(ren, rects.data(), (int)rects.size());
     }
+}
+
+static SDL_Texture* create_scaled_text_texture(SDL_Renderer* ren, const char* s, double scale_factor) {
+    if (!ren || !s || !*s) return nullptr;
+    int base_w = measure_text_width(s, 1);
+    int base_h = FONT10X16_H;
+    if (base_w <= 0 || base_h <= 0) return nullptr;
+
+    SDL_Texture* target = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888,
+                                            SDL_TEXTUREACCESS_TARGET, base_w, base_h);
+    if (!target) return nullptr;
+
+    SDL_Texture* prev_target = SDL_GetRenderTarget(ren);
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(ren, &prev_blend);
+
+    SDL_SetTextureBlendMode(target, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderTarget(ren, target);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    SDL_RenderClear(ren);
+    draw_text(ren, 0, 0, s, {255, 255, 255, 255}, 1);
+
+    SDL_SetRenderTarget(ren, prev_target);
+    SDL_SetRenderDrawBlendMode(ren, prev_blend);
+
+    int dw = std::max(1, (int)std::llround(base_w * scale_factor));
+    int dh = std::max(1, (int)std::llround(base_h * scale_factor));
+    SDL_Texture* scaled = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888,
+                                            SDL_TEXTUREACCESS_TARGET, dw, dh);
+    if (!scaled) {
+        SDL_DestroyTexture(target);
+        return nullptr;
+    }
+
+    prev_target = SDL_GetRenderTarget(ren);
+    SDL_GetRenderDrawBlendMode(ren, &prev_blend);
+    SDL_SetTextureBlendMode(scaled, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderTarget(ren, scaled);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
+    SDL_RenderClear(ren);
+    SDL_SetTextureColorMod(target, 255, 255, 255);
+    SDL_SetTextureAlphaMod(target, 255);
+    SDL_RenderCopy(ren, target, nullptr, nullptr);
+    SDL_SetRenderTarget(ren, prev_target);
+    SDL_SetRenderDrawBlendMode(ren, prev_blend);
+    SDL_DestroyTexture(target);
+    return scaled;
+}
+
+static void draw_cached_text_rect(SDL_Renderer* ren, SDL_Texture* tex, const SDL_Rect& box, SDL_Color col) {
+    if (!ren || !tex) return;
+    int tw = 0, th = 0;
+    SDL_QueryTexture(tex, nullptr, nullptr, &tw, &th);
+    SDL_Rect dst{
+        box.x + (box.w - tw) / 2,
+        box.y + (box.h - th) / 2,
+        tw,
+        th
+    };
+    SDL_SetTextureColorMod(tex, col.r, col.g, col.b);
+    SDL_SetTextureAlphaMod(tex, col.a);
+    SDL_RenderCopy(ren, tex, nullptr, &dst);
 }
 
 // ============================================================================
@@ -266,7 +346,17 @@ static int64_t unix_to_filetime_100ns(std::chrono::system_clock::time_point tp) 
     return (ns / 100) + EPOCH_DIFF_100NS;
 }
 
-enum RecFormat { REC_FITS = 0, REC_FIT_FZ = 1, REC_SER = 2 };
+static std::chrono::system_clock::time_point filetime_100ns_to_unix(int64_t ft) {
+    using namespace std::chrono;
+    constexpr int64_t EPOCH_DIFF_100NS = 11644473600LL * 10000000LL;
+    return system_clock::time_point(duration_cast<system_clock::duration>(
+        nanoseconds((ft - EPOCH_DIFF_100NS) * 100)));
+}
+
+enum RecFormat { REC_FITS = 0, REC_FIT_FZ = 1, REC_SER = 2, REC_AVI = 3 };
+
+// SER and AVI keep one file open for the whole recording.
+static bool is_stream_format(int f) { return f == REC_SER || f == REC_AVI; }
 enum StopMode  { STOP_FRAMES = 0, STOP_SECONDS = 1 };
 enum PreviewMode { PREV_LINEAR = 0, PREV_STRETCH = 1, PREV_AUTO_STF = 2, PREV_COUNT };
 enum ClipColor { CLIP_GREEN = 0, CLIP_RED = 1, CLIP_BLUE = 2, CLIP_COLOR_COUNT };
@@ -358,14 +448,14 @@ static std::string sanitize_prefix(const std::string& s) {
 }
 
 static std::string make_base_filename(const std::string& model_raw, const std::string& sn_raw,
-                                      const std::string& prefix_raw) {
+                                      const std::string& prefix_raw,
+                                      std::chrono::system_clock::time_point now) {
     std::string model = sanitize_token(model_raw);
     std::string sn_clean = sanitize_token(sn_raw);
     std::string sn_tail = sn_clean.size() > 6 ? sn_clean.substr(sn_clean.size() - 6) : sn_clean;
     if (sn_tail.empty()) sn_tail = "000000";
 
     using namespace std::chrono;
-    auto now = system_clock::now();
     auto tt = system_clock::to_time_t(now);
     int msec = (int)std::clamp<long long>(
         duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000, 0, 999);
@@ -397,7 +487,7 @@ static std::string make_base_filename(const std::string& model_raw, const std::s
 
 static std::string make_camera_suffix(const std::string& model_raw, const std::string& sn_raw) {
     std::string sn_clean = sanitize_token(sn_raw);
-    bool sn_meaningful = !sn_clean.empty() &&
+    bool sn_meaningful = !sn_raw.empty() &&
         std::any_of(sn_clean.begin(), sn_clean.end(), [](unsigned char c) { return c != '0'; });
     if (sn_meaningful) {
         return sn_clean.size() > 6 ? sn_clean.substr(sn_clean.size() - 6) : sn_clean;
@@ -413,10 +503,12 @@ static fs::path make_camera_cfg_path(const std::string& model_raw, const std::st
 struct CameraConfig {
     bool loaded = false;
     long gain = 100;
+    long offset = 0;
+    bool has_offset = false;
     long exposure_us = 30000;
     int want_type = CAM_FMT_RAW16;
     int rec_format = REC_FITS;
-    int fpack_q = 0;
+    int avi_codec = AVI_RAW;
     int stop_mode = STOP_FRAMES;
     long target_frames = 100;
     double target_seconds = 10.0;
@@ -429,9 +521,9 @@ struct CameraConfig {
     int clip_color = CLIP_GREEN;
     int preview_mode = PREV_LINEAR;
     bool auto_wb = false;
-    double wb_r = 1.0;
-    double wb_g = 1.0;
-    double wb_b = 1.0;
+    long wb_r = -1;   // hardware units, -1 = camera default
+    long wb_g = -1;
+    long wb_b = -1;
     double zoom = 1.0;
     double pan_x = 0.0;
     double pan_y = 0.0;
@@ -441,6 +533,20 @@ struct CameraConfig {
     int roi_w = 0;
     int roi_h = 0;
     bool roi_active = false;
+
+    bool meteor_auto_enabled = false;
+    bool meteor_dry_run = false;
+    int meteor_grid_step = 8;
+    int meteor_min_cells = 3;
+    int meteor_min_cluster_cells = 2;
+    double meteor_diff_sigma = 6.0;
+    double meteor_min_diff_norm = 0.02;
+    double meteor_min_bg_norm = 0.003;
+    int meteor_hold_frames = 6;
+    int meteor_pre_roll_frames = 12;
+    double meteor_post_roll_s = 2.0;
+    double meteor_max_duration_s = 25.0;
+    double meteor_cooldown_s = 1.0;
 };
 
 static CameraConfig load_camera_config(const fs::path& cfg_path) {
@@ -456,10 +562,11 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
         std::string v = line.substr(eq + 1);
         try {
             if (k == "gain")                cfg.gain = std::stol(v);
+            else if (k == "offset")         { cfg.offset = std::stol(v); cfg.has_offset = true; }
             else if (k == "exposure_us")    cfg.exposure_us = std::stol(v);
             else if (k == "want_type")      cfg.want_type = std::stoi(v);
             else if (k == "rec_format")     cfg.rec_format = std::stoi(v);
-            else if (k == "fpack_q")        cfg.fpack_q = std::stoi(v);
+            else if (k == "avi_codec")      cfg.avi_codec = std::clamp(std::stoi(v), (int)AVI_RAW, (int)AVI_MJPG_MAX);
             else if (k == "stop_mode")      cfg.stop_mode = std::stoi(v);
             else if (k == "target_frames")  cfg.target_frames = std::max<long>(1, std::stol(v));
             else if (k == "target_seconds") cfg.target_seconds = std::max(0.1, std::stod(v));
@@ -473,9 +580,9 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
             else if (k == "preview_mode")   cfg.preview_mode = std::clamp(std::stoi(v), 0, (int)PREV_COUNT - 1);
             else if (k == "auto_stretch")   cfg.preview_mode = (v == "1" || v == "true") ? PREV_AUTO_STF : PREV_LINEAR;
             else if (k == "auto_wb")        cfg.auto_wb = (v == "1" || v == "true");
-            else if (k == "wb_r")           cfg.wb_r = std::clamp(std::stod(v), 0.25, 4.0);
-            else if (k == "wb_g")           cfg.wb_g = std::clamp(std::stod(v), 0.25, 4.0);
-            else if (k == "wb_b")           cfg.wb_b = std::clamp(std::stod(v), 0.25, 4.0);
+            else if (k == "wb_hw_r")        cfg.wb_r = std::stol(v);
+            else if (k == "wb_hw_g")        cfg.wb_g = std::stol(v);
+            else if (k == "wb_hw_b")        cfg.wb_b = std::stol(v);
             else if (k == "zoom")           cfg.zoom = std::clamp(std::stod(v), 0.25, 8.0);
             else if (k == "pan_x")          cfg.pan_x = std::stod(v);
             else if (k == "pan_y")          cfg.pan_y = std::stod(v);
@@ -485,6 +592,19 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
             else if (k == "roi_w")          cfg.roi_w = std::max(0, std::stoi(v));
             else if (k == "roi_h")          cfg.roi_h = std::max(0, std::stoi(v));
             else if (k == "roi_active")     cfg.roi_active = (v == "1" || v == "true");
+            else if (k == "meteor_auto_enabled")     cfg.meteor_auto_enabled = (v == "1" || v == "true");
+            else if (k == "meteor_dry_run")          cfg.meteor_dry_run = (v == "1" || v == "true");
+            else if (k == "meteor_grid_step")        cfg.meteor_grid_step = std::clamp(std::stoi(v), 2, 32);
+            else if (k == "meteor_min_cells")        cfg.meteor_min_cells = std::clamp(std::stoi(v), 1, 64);
+            else if (k == "meteor_min_cluster_cells") cfg.meteor_min_cluster_cells = std::clamp(std::stoi(v), 1, 32);
+            else if (k == "meteor_diff_sigma")       cfg.meteor_diff_sigma = std::clamp(std::stod(v), 1.0, 20.0);
+            else if (k == "meteor_min_diff_norm")    cfg.meteor_min_diff_norm = std::clamp(std::stod(v), 0.0, 0.5);
+            else if (k == "meteor_min_bg_norm")      cfg.meteor_min_bg_norm = std::clamp(std::stod(v), 0.0, 0.2);
+            else if (k == "meteor_hold_frames")      cfg.meteor_hold_frames = std::clamp(std::stoi(v), 0, 60);
+            else if (k == "meteor_pre_roll_frames")  cfg.meteor_pre_roll_frames = std::clamp(std::stoi(v), 0, 60);
+            else if (k == "meteor_post_roll_s")      cfg.meteor_post_roll_s = std::clamp(std::stod(v), 0.2, 30.0);
+            else if (k == "meteor_max_duration_s")   cfg.meteor_max_duration_s = std::clamp(std::stod(v), 2.0, 300.0);
+            else if (k == "meteor_cooldown_s")       cfg.meteor_cooldown_s = std::clamp(std::stod(v), 0.0, 60.0);
         } catch (...) {}
     }
     cfg.loaded = true;
@@ -498,10 +618,11 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
         std::ofstream out(tmp_path, std::ios::trunc);
         if (!out.is_open()) return false;
         out << "gain=" << cfg.gain << "\n"
+            << "offset=" << cfg.offset << "\n"
             << "exposure_us=" << cfg.exposure_us << "\n"
             << "want_type=" << cfg.want_type << "\n"
             << "rec_format=" << cfg.rec_format << "\n"
-            << "fpack_q=" << cfg.fpack_q << "\n"
+            << "avi_codec=" << cfg.avi_codec << "\n"
             << "stop_mode=" << cfg.stop_mode << "\n"
             << "target_frames=" << cfg.target_frames << "\n"
             << "target_seconds=" << cfg.target_seconds << "\n"
@@ -514,9 +635,9 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "clip_color=" << cfg.clip_color << "\n"
             << "preview_mode=" << cfg.preview_mode << "\n"
             << "auto_wb=" << (cfg.auto_wb ? 1 : 0) << "\n"
-            << "wb_r=" << cfg.wb_r << "\n"
-            << "wb_g=" << cfg.wb_g << "\n"
-            << "wb_b=" << cfg.wb_b << "\n"
+            << "wb_hw_r=" << cfg.wb_r << "\n"
+            << "wb_hw_g=" << cfg.wb_g << "\n"
+            << "wb_hw_b=" << cfg.wb_b << "\n"
             << "zoom=" << cfg.zoom << "\n"
             << "pan_x=" << cfg.pan_x << "\n"
             << "pan_y=" << cfg.pan_y << "\n"
@@ -525,7 +646,20 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "roi_y=" << cfg.roi_y << "\n"
             << "roi_w=" << cfg.roi_w << "\n"
             << "roi_h=" << cfg.roi_h << "\n"
-            << "roi_active=" << (cfg.roi_active ? 1 : 0) << "\n";
+            << "roi_active=" << (cfg.roi_active ? 1 : 0) << "\n"
+            << "meteor_auto_enabled=" << (cfg.meteor_auto_enabled ? 1 : 0) << "\n"
+            << "meteor_dry_run=" << (cfg.meteor_dry_run ? 1 : 0) << "\n"
+            << "meteor_grid_step=" << cfg.meteor_grid_step << "\n"
+            << "meteor_min_cells=" << cfg.meteor_min_cells << "\n"
+            << "meteor_min_cluster_cells=" << cfg.meteor_min_cluster_cells << "\n"
+            << "meteor_diff_sigma=" << cfg.meteor_diff_sigma << "\n"
+            << "meteor_min_diff_norm=" << cfg.meteor_min_diff_norm << "\n"
+            << "meteor_min_bg_norm=" << cfg.meteor_min_bg_norm << "\n"
+            << "meteor_hold_frames=" << cfg.meteor_hold_frames << "\n"
+            << "meteor_pre_roll_frames=" << cfg.meteor_pre_roll_frames << "\n"
+            << "meteor_post_roll_s=" << cfg.meteor_post_roll_s << "\n"
+            << "meteor_max_duration_s=" << cfg.meteor_max_duration_s << "\n"
+            << "meteor_cooldown_s=" << cfg.meteor_cooldown_s << "\n";
     }
     std::error_code ec;
     fs::rename(tmp_path, cfg_path, ec);
@@ -545,6 +679,10 @@ struct FitsMeta {
     double pixel_size_um = 0.0;
     bool is_color = false;
     CameraBayerPattern bayer = CAM_BAYER_RG;
+    bool has_offset = false, has_temp = false, has_wb_r = false, has_wb_b = false;
+    long offset = 0, wb_r = 0, wb_b = 0;
+    double temp_c = 0.0;
+    int roi_x = 0, roi_y = 0;  // ROI origin on the sensor
 };
 
 static void fits_write_card(std::vector<char>& hdr, const char* key, const std::string& val_str,
@@ -555,32 +693,49 @@ static void fits_write_card(std::vector<char>& hdr, const char* key, const std::
 
     size_t klen = std::min<size_t>(8, std::strlen(key));
     std::memcpy(card, key, klen);
-    if (std::strlen(key) > 0) {
+    if (std::strlen(key) > 0 && std::strcmp(key, "END") != 0) {
         card[8] = '=';
         card[9] = ' ';
+        size_t comment_pos = 31;
         if (is_str) {
             card[10] = '\'';
-            size_t vlen = std::min<size_t>(18, val_str.size());
+            size_t vlen = std::min<size_t>(68, val_str.size());
             std::memcpy(card + 11, val_str.data(), vlen);
             card[11 + vlen] = '\'';
+            comment_pos = std::max<size_t>(31, 13 + vlen);
         } else {
             size_t start = (val_str.size() < 20) ? (30 - val_str.size()) : 10;
             size_t vlen = std::min<size_t>(20, val_str.size());
             std::memcpy(card + start, val_str.data(), vlen);
         }
-        if (comment && *comment) {
-            card[31] = '/';
-            card[32] = ' ';
-            size_t clen = std::min<size_t>(47, std::strlen(comment));
-            std::memcpy(card + 33, comment, clen);
+        if (comment && *comment && comment_pos + 2 < 80) {
+            card[comment_pos] = '/';
+            size_t clen = std::min<size_t>(78 - comment_pos, std::strlen(comment));
+            std::memcpy(card + comment_pos + 2, comment, clen);
         }
     }
     hdr.insert(hdr.end(), card, card + 80);
 }
 
+// "YYYY-MM-DDTHH:MM:SS.mmm", UTC or local time.
+static std::string fits_date(int64_t filetime_100ns, bool utc) {
+    using namespace std::chrono;
+    const auto tp = filetime_100ns_to_unix(filetime_100ns);
+    const std::time_t tt = system_clock::to_time_t(floor<seconds>(tp));
+    const int ms = (int)(duration_cast<milliseconds>(tp.time_since_epoch()).count() % 1000);
+    std::tm tm{};
+    if (utc) gmtime_r(&tt, &tm);
+    else localtime_r(&tt, &tm);
+    char date[32], out[48];
+    std::strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &tm);
+    std::snprintf(out, sizeof(out), "%s.%03d", date, ms);
+    return out;
+}
+
 static bool write_fits_file(const fs::path& path, const uint8_t* raw, int W, int H,
                             int img_type, long exposure_us, long gain,
-                            const std::string& camera_name, const FitsMeta& meta) {
+                            const std::string& camera_name, const FitsMeta& meta,
+                            int64_t frame_ts) {
     const int bits = type_bits(img_type);
     const int bitpix = (bits <= 8) ? 8 : 16;
 
@@ -593,6 +748,12 @@ static bool write_fits_file(const fs::path& path, const uint8_t* raw, int W, int
     fits_write_card(hdr, "NAXIS2", std::to_string(H), false, "height");
     fits_write_card(hdr, "BZERO", (bitpix == 16) ? "32768" : "0", false, "unsigned offset");
     fits_write_card(hdr, "BSCALE", "1", false, "scale");
+    if (frame_ts > 0) {
+        // The frame is timestamped on arrival; the exposure began about EXPTIME earlier.
+        const int64_t start = frame_ts - (int64_t)exposure_us * 10;
+        fits_write_card(hdr, "DATE-OBS", fits_date(start, true), true, "UTC, exposure start");
+        fits_write_card(hdr, "DATE-LOC", fits_date(start, false), true, "local, exposure start");
+    }
     fits_write_card(hdr, "EXPTIME", std::to_string(exposure_us / 1e6), false, "exposure in seconds");
     fits_write_card(hdr, "GAIN", std::to_string(gain), false, "camera gain");
     if (meta.focal_mm > 0.0) {
@@ -609,6 +770,25 @@ static bool write_fits_file(const fs::path& path, const uint8_t* raw, int W, int
     if (meta.is_color) {
         fits_write_card(hdr, "BAYERPAT", bayer_pattern_str(meta.bayer), true, "Bayer sensor pattern");
     }
+    if (meta.has_offset) {
+        fits_write_card(hdr, "OFFSET", std::to_string(meta.offset), false, "camera black level");
+    }
+    if (meta.has_temp) {
+        char tbuf[32];
+        std::snprintf(tbuf, sizeof(tbuf), "%.1f", meta.temp_c);
+        fits_write_card(hdr, "CCD-TEMP", tbuf, false, "sensor temperature, C");
+    }
+    fits_write_card(hdr, "XBINNING", "1", false, "binning X");
+    fits_write_card(hdr, "YBINNING", "1", false, "binning Y");
+    fits_write_card(hdr, "XORGSUBF", std::to_string(meta.roi_x), false, "ROI origin X on sensor");
+    fits_write_card(hdr, "YORGSUBF", std::to_string(meta.roi_y), false, "ROI origin Y on sensor");
+    if (meta.has_wb_r) {
+        fits_write_card(hdr, "WB_R", std::to_string(meta.wb_r), false, "camera WB red, SDK units");
+    }
+    if (meta.has_wb_b) {
+        fits_write_card(hdr, "WB_B", std::to_string(meta.wb_b), false, "camera WB blue, SDK units");
+    }
+    fits_write_card(hdr, "SWCREATE", "FastCatch " FASTCATCH_VERSION, true, "software");
     fits_write_card(hdr, "INSTRUME", camera_name.substr(0, 18), true, "camera model");
     fits_write_card(hdr, "END", "", false, "");
 
@@ -648,21 +828,22 @@ public:
     bool open(const fs::path& path, int W, int H, int bits, bool color,
               CameraBayerPattern bayer, const std::string& instrument) {
         close();
-        out_.open(path, std::ios::binary);
+        out_.open(path, std::ios::binary | std::ios::trunc);
         if (!out_) return false;
         path_ = path;
         frames_ = 0;
         timestamps_.clear();
         W_ = W; H_ = H; bits_ = bits; color_ = color;
 
+        const bool force_mono = (std::getenv("FASTCATCH_SER_MONO") != nullptr);
         int32_t color_id = 0;
-        if (color) {
+        if (color && !force_mono) {
             switch (bayer) {
-                case CAM_BAYER_RG: color_id = 8; break;
-                case CAM_BAYER_GR: color_id = 9; break;
+                case CAM_BAYER_RG: color_id = 8;  break;
+                case CAM_BAYER_GR: color_id = 9;  break;
                 case CAM_BAYER_GB: color_id = 10; break;
                 case CAM_BAYER_BG: color_id = 11; break;
-                default:           color_id = 8; break;
+                default:           color_id = 8;  break;
             }
         }
 
@@ -670,21 +851,33 @@ public:
         std::memset(hdr, 0, sizeof(hdr));
         std::memcpy(hdr + 0, "LUCAM-RECORDER", 14);
         auto write_i32_le = [&](int off, int32_t v) {
-            hdr[off + 0] = (char)(v & 0xFF);
-            hdr[off + 1] = (char)((v >> 8) & 0xFF);
-            hdr[off + 2] = (char)((v >> 16) & 0xFF);
-            hdr[off + 3] = (char)((v >> 24) & 0xFF);
+            uint32_t u = (uint32_t)v;
+            hdr[off + 0] = (char)(u & 0xFF);
+            hdr[off + 1] = (char)((u >> 8) & 0xFF);
+            hdr[off + 2] = (char)((u >> 16) & 0xFF);
+            hdr[off + 3] = (char)((u >> 24) & 0xFF);
         };
         write_i32_le(14, 0);
         write_i32_le(18, color_id);
-        write_i32_le(22, 1);
+        write_i32_le(22, 0);  // 0 = little-endian data, as capture programs actually read it
         write_i32_le(26, W);
         write_i32_le(30, H);
         write_i32_le(34, bits);
         write_i32_le(38, 0);
 
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_local{};
+        localtime_r(&tt, &tm_local);
+        const int64_t utc = unix_to_filetime_100ns(now) + SER_EPOCH_SHIFT_100NS;
+        const int64_t local = utc + (int64_t)tm_local.tm_gmtoff * 10000000LL;
+        for (int i = 0; i < 8; ++i) {
+            hdr[162 + i] = (char)(((uint64_t)local >> (i * 8)) & 0xFF);
+            hdr[170 + i] = (char)(((uint64_t)utc >> (i * 8)) & 0xFF);
+        }
+
         std::string inst = instrument.substr(0, 40);
-        std::memcpy(hdr + 42, inst.data(), inst.size());
+        std::memcpy(hdr + 82, inst.data(), inst.size());
         out_.write(hdr, sizeof(hdr));
         return (bool)out_;
     }
@@ -692,6 +885,7 @@ public:
     bool write_frame(const uint8_t* raw, int cur_type, int64_t ts_filetime_100ns = 0) {
         if (!out_ || !out_.is_open()) return false;
         const size_t npix = (size_t)W_ * H_;
+
         if (bits_ <= 8) {
             if (cur_type == CAM_FMT_RAW8) {
                 out_.write((const char*)raw, (std::streamsize)npix);
@@ -718,6 +912,7 @@ public:
         int64_t ts = (ts_filetime_100ns > 0)
             ? ts_filetime_100ns
             : unix_to_filetime_100ns(std::chrono::system_clock::now());
+        ts += SER_EPOCH_SHIFT_100NS;
         if (!timestamps_.empty() && ts < timestamps_.back()) {
             ts = timestamps_.back();
         }
@@ -730,34 +925,33 @@ public:
 
     void close() {
         if (out_.is_open()) {
-            auto write_i64_le = [&](std::streamoff off, int64_t v) {
-                out_.seekp(off, std::ios::beg);
-                uint64_t u = (uint64_t)v;
-                char tb[8];
-                for (int i = 0; i < 8; ++i) tb[i] = (char)((u >> (i * 8)) & 0xFF);
-                out_.write(tb, 8);
-            };
+            out_.clear();
 
-            if (!timestamps_.empty()) {
+            if (frames_ > 0 && !timestamps_.empty()) {
                 out_.seekp(0, std::ios::end);
                 int64_t prev = 0;
-                for (int64_t ts : timestamps_) {
+                for (int i = 0; i < frames_ && i < (int)timestamps_.size(); ++i) {
+                    int64_t ts = timestamps_[i];
                     if (ts < prev) ts = prev;
                     prev = ts;
                     uint64_t u = (uint64_t)ts;
                     char tb[8];
-                    for (int i = 0; i < 8; ++i) tb[i] = (char)((u >> (i * 8)) & 0xFF);
+                    for (int b = 0; b < 8; ++b) tb[b] = (char)((u >> (b * 8)) & 0xFF);
                     out_.write(tb, 8);
                 }
-                write_i64_le(14, timestamps_.back());
-                write_i64_le(22, timestamps_.front());
             }
 
+            out_.clear();
             out_.seekp(38, std::ios::beg);
-            int32_t fc = frames_;
-            char b[4] = {(char)(fc & 0xFF), (char)((fc >> 8) & 0xFF),
-                         (char)((fc >> 16) & 0xFF), (char)((fc >> 24) & 0xFF)};
+            uint32_t fc = (uint32_t)std::max(0, frames_);
+            char b[4] = {
+                (char)(fc & 0xFF),
+                (char)((fc >> 8) & 0xFF),
+                (char)((fc >> 16) & 0xFF),
+                (char)((fc >> 24) & 0xFF)
+            };
             out_.write(b, 4);
+            out_.flush();
             out_.close();
         }
     }
@@ -765,6 +959,9 @@ public:
     ~SerWriter() { close(); }
 
 private:
+    // Distance between 0001-01-01 (SER) and 1601-01-01 (FILETIME).
+    static constexpr int64_t SER_EPOCH_SHIFT_100NS = 504911232000000000LL;
+
     std::ofstream out_;
     fs::path path_;
     std::vector<uint8_t> tmp8_;
@@ -775,14 +972,36 @@ private:
 };
 
 // ============================================================================
-// Shared state and async writer
+// Shared state, Meteor auto-recording helpers, and async writer
 // ============================================================================
 
+struct AutoRecState {
+    bool is_auto = false;
+    bool had_active = false;
+    std::chrono::steady_clock::time_point started_tp{};
+    std::chrono::steady_clock::time_point last_active_tp{};
+    std::chrono::steady_clock::time_point cooldown_until_tp{};
+    double post_roll_s = 2.0;
+    double max_duration_s = 25.0;
+    double cooldown_s = 1.0;
+
+    void arm(std::chrono::steady_clock::time_point now) {
+        is_auto = true;
+        had_active = true;
+        started_tp = now;
+        last_active_tp = now;
+    }
+
+    void reset() {
+        is_auto = false;
+        had_active = false;
+    }
+};
+
 struct WriteJob {
-    int kind = 0; // 0 = open_ser, 1 = frame, 2 = close_ser
+    int kind = 0;
     uint64_t rec_gen = 0;
     int fmt = REC_FITS;
-    int fpack_q = 0;
     int img_type = CAM_FMT_RAW16;
     int W = 0, H = 0;
     long exp_us = 0;
@@ -792,13 +1011,70 @@ struct WriteJob {
     CameraBayerPattern bayer = CAM_BAYER_RG;
     FitsMeta meta{};
     std::string model_name;
+    int avi_codec = AVI_RAW;
+    std::vector<uint8_t> tone_lut;
     fs::path dir_path;
     std::string base_name;
     std::vector<uint8_t> data;
 };
 
+struct RawStretchParams {
+    bool valid = false;
+    double lo = 0.0;
+    double hi = 255.0;
+    double m  = 0.5;
+    bool use_mtf = false;
+};
+
+static uint8_t eval_raw_stretch_u8(double v, const RawStretchParams& p) {
+    if (p.hi <= p.lo) return 0;
+    double t = (v - p.lo) / (p.hi - p.lo);
+    if (t <= 0.0) return 0;
+    if (t >= 1.0) return 255;
+    if (!p.use_mtf) {
+        return (uint8_t)std::clamp(t * 255.0, 0.0, 255.0);
+    }
+    double denom = (p.m + 2.0 * t - 1.0);
+    if (std::abs(denom) < 1e-12) return 0;
+    double y = ((p.m - 1.0) * t) / denom;
+    return (uint8_t)std::clamp(y * 255.0, 0.0, 255.0);
+}
+
+// 8-bit tone curve equal to the preview: stretch if given, plain shift otherwise.
+static std::vector<uint8_t> make_tone_lut(int img_type, const RawStretchParams& p, int params_type) {
+    const int bits = type_bits(img_type);
+    const bool stretch = p.valid && params_type == img_type;
+    std::vector<uint8_t> lut(bits > 8 ? 65536 : 256);
+    for (size_t v = 0; v < lut.size(); ++v) {
+        lut[v] = stretch ? eval_raw_stretch_u8((double)v, p)
+                         : (uint8_t)std::min<size_t>(255, v >> (bits - 8));
+    }
+    return lut;
+}
+
+// Running average of the pixel under the mouse (sensor coordinates).
+struct PixelProbe {
+    std::mutex m;
+    int x = -1, y = -1;
+    uint64_t sum = 0;
+    uint64_t count = 0;
+
+    void push_locked(uint32_t value) {
+        sum += value;
+        ++count;
+    }
+    void clear_locked() { sum = 0; count = 0; }
+};
+
 struct Shared {
+    PixelProbe probe;
+    std::atomic<int> avi_codec{AVI_RAW};
+    std::mutex tone_m;                 // preview stretch, used for AVI
+    RawStretchParams tone_params{};    // valid == false -> linear
+    int tone_type = -1;
+
     std::atomic<long> gain{100};
+    std::atomic<long> offset{0};
     std::atomic<long> exposure_us{30000};
     std::atomic<int>  want_type{CAM_FMT_RAW16};
     std::atomic<bool> quit{false};
@@ -807,10 +1083,12 @@ struct Shared {
     std::atomic<int>      last_err{0};
 
     std::atomic<bool> auto_wb{false};
-    std::atomic<double> wb_r{1.0};
-    std::atomic<double> wb_g{1.0};
-    std::atomic<double> wb_b{1.0};
+    std::atomic<long> wb_r{0};              // hardware units
+    std::atomic<long> wb_g{0};
+    std::atomic<long> wb_b{0};
     std::atomic<uint64_t> wb_ver{0};
+    std::atomic<uint64_t> wb_applied_ver{0};
+    std::atomic<uint64_t> wb_applied_seq{0};  // frame counter at the moment of apply
 
     std::atomic<uint64_t> roi_ver{0};
     std::atomic<int> roi_drop_frames{0};
@@ -819,7 +1097,6 @@ struct Shared {
     std::atomic<bool> rec_stop_req{false};
     std::atomic<uint64_t> rec_gen{0};
     std::atomic<int>  rec_format{REC_FITS};
-    std::atomic<int>  fpack_q{0};
     std::atomic<int>  stop_mode{STOP_FRAMES};
     std::atomic<long> target_frames{100};
     std::atomic<double> target_seconds{10.0};
@@ -831,6 +1108,19 @@ struct Shared {
     std::atomic<double> rec_elapsed_s{0.0};
     std::atomic<double> free_space_gb{-1.0};
 
+    std::atomic<bool> meteor_auto_enabled{false};
+    std::atomic<bool> meteor_dry_run{false};
+    std::atomic<bool> meteor_active_detect{false};
+    std::atomic<bool> meteor_auto_rec_active{false};
+    std::atomic<int>  meteor_active_cells{0};
+    std::atomic<uint64_t> meteor_worker_dropped{0};
+    std::atomic<uint64_t> meteor_events{0};
+    std::atomic<double> meteor_last_score{0.0};
+    std::atomic<double> meteor_post_roll_left_s{0.0};
+    std::atomic<uint64_t> meteor_cfg_ver{0};
+    std::atomic<uint64_t> meteor_reset_ver{0};
+    std::atomic<bool> meteor_fpack_fallback_fits{false};
+
     std::mutex cfg_m;
     std::string out_dir = "./camera-images";
     std::string file_prefix;
@@ -838,6 +1128,12 @@ struct Shared {
     double focal_mm = 1200.0;
     double pixel_size_um = 2.9;
     RoiRect active_roi{};
+
+    MeteorDetectorConfig meteor_det_cfg{};
+    size_t meteor_pre_roll_frames = 12;
+    double meteor_post_roll_s = 2.0;
+    double meteor_max_duration_s = 25.0;
+    double meteor_cooldown_s = 1.0;
 
     std::mutex m;
     std::vector<uint8_t> frame;
@@ -852,13 +1148,6 @@ struct Shared {
     std::deque<WriteJob> wq;
     bool writer_stop = false;
 };
-
-static long scale_wb_to_caps(double gain_val, const Caps& c, double fallback_def) {
-    if (!c.ok || c.max <= c.min) return (long)std::llround(gain_val * fallback_def);
-    double norm = std::clamp((gain_val - 0.25) / (4.0 - 0.25), 0.0, 1.0);
-    long v = (long)std::llround(c.min + norm * (double)(c.max - c.min));
-    return std::max(c.min, std::min(c.max, v));
-}
 
 static bool ensure_dir_ready(const fs::path& dir_path, Shared& S) {
     std::error_code ec;
@@ -880,8 +1169,10 @@ static bool ensure_dir_ready(const fs::path& dir_path, Shared& S) {
 
 static void writer_loop(Shared& S) {
     SerWriter ser;
+    AviWriter avi;
     bool ser_ok = false;
     uint64_t ser_gen = 0;
+    int fpack_consecutive_fails = 0;
 
     while (true) {
         WriteJob job;
@@ -896,6 +1187,7 @@ static void writer_loop(Shared& S) {
 
         if (job.kind == 0) {
             if (ser.is_open()) ser.close();
+            avi.close();
             ser_ok = false;
             ser_gen = job.rec_gen;
 
@@ -903,12 +1195,17 @@ static void writer_loop(Shared& S) {
                 if (job.rec_gen == S.rec_gen.load()) S.rec_dropped.fetch_add(1);
                 continue;
             }
-            fs::path full = job.dir_path / (job.base_name + ".ser");
-            int bits = (job.img_type == CAM_FMT_RAW8) ? 8 : 16;
-            ser_ok = ser.open(full, job.W, job.H, bits, job.is_color, job.bayer, job.model_name);
+            const bool is_avi = (job.fmt == REC_AVI);
+            const std::string name = job.base_name + (is_avi ? ".avi" : ".ser");
+            if (is_avi) {
+                ser_ok = avi.open(job.dir_path, job.base_name, job.W, job.H, job.is_color, job.bayer,
+                                  job.avi_codec, std::move(job.tone_lut));
+            } else {
+                int bits = (job.img_type == CAM_FMT_RAW8) ? 8 : 16;
+                ser_ok = ser.open(job.dir_path / name, job.W, job.H, bits, job.is_color, job.bayer, job.model_name);
+            }
             std::lock_guard<std::mutex> lk(S.cfg_m);
-            S.status_msg = ser_ok ? ("Rec SER: " + job.base_name + ".ser")
-                                  : "SER open error!";
+            S.status_msg = ser_ok ? ("Rec: " + name) : "Video open error!";
             if (!ser_ok && job.rec_gen == S.rec_gen.load()) {
                 S.rec_dropped.fetch_add(1);
             }
@@ -916,8 +1213,9 @@ static void writer_loop(Shared& S) {
         }
 
         if (job.kind == 2) {
-            if (ser.is_open() && job.rec_gen == ser_gen) {
-                ser.close();
+            if (job.rec_gen == ser_gen) {
+                if (ser.is_open()) ser.close();
+                avi.close();
                 ser_ok = false;
             }
             continue;
@@ -927,42 +1225,46 @@ static void writer_loop(Shared& S) {
         if (job.fmt == REC_SER) {
             ok = ser_ok && (job.rec_gen == ser_gen) &&
                  ser.write_frame(job.data.data(), job.img_type, job.ts_filetime_100ns);
+        } else if (job.fmt == REC_AVI) {
+            ok = ser_ok && (job.rec_gen == ser_gen) &&
+                 avi.write_frame(job.data.data(), type_bits(job.img_type),
+                                 job.ts_filetime_100ns, job.exp_us);
         } else if (ensure_dir_ready(job.dir_path, S)) {
-            if (job.fmt == REC_FITS) {
+            int eff_fmt = job.fmt;
+            if (eff_fmt == REC_FIT_FZ && S.meteor_fpack_fallback_fits.load(std::memory_order_acquire)) {
+                eff_fmt = REC_FITS;
+            }
+            if (eff_fmt == REC_FITS) {
                 fs::path full = job.dir_path / (job.base_name + ".fits");
                 ok = write_fits_file(full, job.data.data(), job.W, job.H,
-                                     job.img_type, job.exp_us, job.gain, job.model_name, job.meta);
-            } else if (job.fmt == REC_FIT_FZ) {
+                                     job.img_type, job.exp_us, job.gain, job.model_name, job.meta, job.ts_filetime_100ns);
+            } else if (eff_fmt == REC_FIT_FZ) {
                 fs::path tmp_fits = job.dir_path / (job.base_name + ".fits");
                 fs::path tmp_fz   = job.dir_path / (job.base_name + ".fits.fz");
                 fs::path out_fz   = job.dir_path / (job.base_name + ".fit.fz");
                 if (write_fits_file(tmp_fits, job.data.data(), job.W, job.H,
-                                    job.img_type, job.exp_us, job.gain, job.model_name, job.meta)) {
-                    std::string q_arg = (job.fpack_q > 0) ? (" -q " + std::to_string(job.fpack_q)) : "";
-                    std::string cmd = "fpack -D" + q_arg + " \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
+                                    job.img_type, job.exp_us, job.gain, job.model_name, job.meta, job.ts_filetime_100ns)) {
+                    std::string cmd = "fpack -D \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
                     int rc = std::system(cmd.c_str());
                     std::error_code ec;
-                    bool fallback_used = false;
-                    if ((rc != 0 || !fs::exists(tmp_fz, ec)) && job.fpack_q > 0 && fs::exists(tmp_fits, ec)) {
-                        std::string cmd_lossless = "fpack -D \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
-                        rc = std::system(cmd_lossless.c_str());
-                        fallback_used = (rc == 0 && fs::exists(tmp_fz, ec));
-                    }
                     if (rc == 0 && fs::exists(tmp_fz, ec)) {
                         fs::remove(out_fz, ec);
                         fs::rename(tmp_fz, out_fz, ec);
                         ok = !ec;
-                        if (ok && fallback_used) {
-                            std::lock_guard<std::mutex> lk(S.cfg_m);
-                            S.status_msg = "fpack fallback lossless";
-                        }
+                        if (ok) fpack_consecutive_fails = 0;
                     } else {
-                        std::fprintf(stderr, "fpack failed rc=%d for %s\n", rc, tmp_fits.c_str());
-                        fs::remove(tmp_fits, ec);
+                        ++fpack_consecutive_fails;
+                        std::fprintf(stderr, "fpack failed rc=%d (streak=%d) for %s\n",
+                                     rc, fpack_consecutive_fails, tmp_fits.c_str());
                         fs::remove(tmp_fz, ec);
-                        ok = false;
+                        ok = fs::exists(tmp_fits, ec);
                         std::lock_guard<std::mutex> lk(S.cfg_m);
-                        S.status_msg = "fpack failed (rc=" + std::to_string(rc) + ")";
+                        if (fpack_consecutive_fails >= 3) {
+                            S.meteor_fpack_fallback_fits.store(true, std::memory_order_release);
+                            S.status_msg = "fpack guard -> FITS";
+                        } else {
+                            S.status_msg = "fpack fallback FITS (rc=" + std::to_string(rc) + ")";
+                        }
                     }
                 }
             }
@@ -978,14 +1280,17 @@ static void writer_loop(Shared& S) {
     }
 
     if (ser.is_open()) ser.close();
+    avi.close();
 }
+
+static uint32_t read_pixel_raw(const std::vector<uint8_t>& raw, int type, int W, int H, int sx, int sy);
 
 static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Shared& S) {
     const int MAX_W = dev.width, MAX_H = dev.height;
     const size_t max_bytes = (size_t)MAX_W * MAX_H * 2;
     std::vector<uint8_t> buf(max_bytes);
 
-    long cur_gain = -1, cur_exp = -1;
+    long cur_gain = -1, cur_offset = -1, cur_exp = -1;
     int  cur_type = -1;
     uint64_t cur_roi_ver = 0;
     uint64_t cur_wb_ver = 0;
@@ -993,6 +1298,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
     int cur_w = MAX_W, cur_h = MAX_H;
     bool running = false;
     bool gain_err_logged = false;
+    bool offset_err_logged = false;
 
     bool rec_was_active = false;
     bool ser_session_open = false;
@@ -1000,15 +1306,62 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
     long rec_enqueued = 0;
 
     auto rec_start_tp = std::chrono::steady_clock::now();
-    auto last_frame_tp = std::chrono::steady_clock::now();
-    bool have_last_frame_tp = false;
+    long drop_base = -1;  // SDK drop counter at recording start
+    auto last_drop_tp = std::chrono::steady_clock::now();
+    auto update_skip = [&]() {
+        const long n = cam->get_dropped_frames();
+        if (n < 0) return;
+        if (drop_base < 0 || n < drop_base) drop_base = n;
+        S.rec_est_dropped.store(n - drop_base);
+    };
     auto last_space_tp = std::chrono::steady_clock::now();
     bool space_checked_on_start = false;
     bool space_checked_on_cam_start = false;
 
+    MeteorDetectorConfig cur_det_cfg{};
+    size_t cur_pre_roll_frames = 12;
+    {
+        std::lock_guard<std::mutex> lk(S.cfg_m);
+        cur_det_cfg = S.meteor_det_cfg;
+        cur_pre_roll_frames = S.meteor_pre_roll_frames;
+    }
+    MeteorWorker meteor_worker(cur_det_cfg);
+    PreRollRing pre_roll(PreRollConfig{cur_pre_roll_frames, 256ULL * 1024ULL * 1024ULL});
+    AutoRecState auto_rec{};
+    {
+        std::lock_guard<std::mutex> lk(S.cfg_m);
+        auto_rec.post_roll_s = S.meteor_post_roll_s;
+        auto_rec.max_duration_s = S.meteor_max_duration_s;
+        auto_rec.cooldown_s = S.meteor_cooldown_s;
+    }
+    uint64_t cur_meteor_cfg_ver = S.meteor_cfg_ver.load(std::memory_order_acquire);
+    uint64_t cur_meteor_reset_ver = S.meteor_reset_ver.load(std::memory_order_acquire);
+    bool meteor_worker_started = false;
+    bool meteor_active_state = false;
+    bool meteor_triggered_edge = false;
+    int meteor_warmup_left = 15;
+
     FitsMeta meta;
     meta.is_color = dev.is_color;
     meta.bayer = dev.bayer;
+
+    double temp_c = 0.0;
+    bool temp_ok = false;
+    auto last_temp_tp = std::chrono::steady_clock::time_point{};  // read on first pass
+
+    // Camera state written to FITS headers; called right before a job is filled.
+    auto fill_camera_meta = [&]() {
+        meta.has_offset = dev.offset_caps.ok;
+        meta.offset = cur_offset;
+        meta.has_temp = temp_ok;
+        meta.temp_c = temp_c;
+        meta.has_wb_r = dev.is_color && dev.wb_r_caps.ok;
+        meta.has_wb_b = dev.is_color && dev.wb_b_caps.ok;
+        meta.wb_r = S.wb_r.load();
+        meta.wb_b = S.wb_b.load();
+        meta.roi_x = cur_roi.active ? cur_roi.x : 0;
+        meta.roi_y = cur_roi.active ? cur_roi.y : 0;
+    };
 
     auto refresh_free_space = [&](const std::chrono::steady_clock::time_point& tp) {
         std::string dir_str;
@@ -1020,11 +1373,22 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         last_space_tp = tp;
     };
 
-    auto push_writer_job = [&](WriteJob&& job) -> bool {
-        size_t cap = S.writer_queue_cap.load();
+    auto push_writer_job = [&](WriteJob&& job, bool allow_evict_old = false) -> bool {
+        size_t cap = std::max<size_t>(1, S.writer_queue_cap.load());
         std::lock_guard<std::mutex> lk(S.wq_m);
-        if (S.wq.size() >= cap) {
-            return false;
+        if (job.kind == 1 && S.wq.size() >= cap) {
+            if (allow_evict_old && job.kind == 1 && !is_stream_format(job.fmt)) {
+                for (auto it = S.wq.begin(); it != S.wq.end(); ++it) {
+                    if (it->kind == 1 && it->rec_gen == job.rec_gen) {
+                        S.wq.erase(it);
+                        S.rec_dropped.fetch_add(1);
+                        break;
+                    }
+                }
+            }
+            if (S.wq.size() >= cap) {
+                return false;
+            }
         }
         S.wq.push_back(std::move(job));
         S.writer_queue_len.store(S.wq.size());
@@ -1032,8 +1396,36 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         return true;
     };
 
+    // File name from the frame's own timestamp; a suffix keeps names unique
+    // when several frames fall into the same millisecond.
+    std::string last_base;
+    int same_base_n = 0;
+    auto frame_name = [&](const std::string& prefix, int64_t ts) {
+        std::string base = make_base_filename(dev.model_name, dev.serial_number, prefix,
+                                              filetime_100ns_to_unix(ts));
+        if (base == last_base) return base + "-" + std::to_string(++same_base_n);
+        last_base = base;
+        same_base_n = 0;
+        return base;
+    };
+
+    // The AVI tone curve is taken once, at the start, to keep brightness steady.
+    auto fill_avi_job = [&](WriteJob& j) {
+        if (j.fmt != REC_AVI) return;
+        j.avi_codec = S.avi_codec.load();
+        RawStretchParams p;
+        int type = -1;
+        {
+            std::lock_guard<std::mutex> lk(S.tone_m);
+            p = S.tone_params;
+            type = S.tone_type;
+        }
+        j.tone_lut = make_tone_lut(j.img_type, p, type);
+    };
+
     auto stop_recording = [&](const char* reason) {
         long queued_snap = rec_enqueued;
+        if (rec_was_active) update_skip();
         if (ser_session_open) {
             WriteJob j;
             j.kind = 2;
@@ -1046,9 +1438,11 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         }
         S.rec_active.store(false);
         S.rec_stop_req.store(false);
+        S.meteor_auto_rec_active.store(false);
+        S.meteor_post_roll_left_s.store(0.0);
+        auto_rec.reset();
         rec_was_active = false;
         rec_enqueued = 0;
-        have_last_frame_tp = false;
         space_checked_on_start = false;
         last_space_tp = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lk(S.cfg_m);
@@ -1061,10 +1455,72 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             stop_recording("manual");
         }
 
+        uint64_t m_ver = S.meteor_cfg_ver.load(std::memory_order_acquire);
+        if (m_ver != cur_meteor_cfg_ver) {
+            MeteorDetectorConfig next_cfg{};
+            size_t next_pre = 12;
+            {
+                std::lock_guard<std::mutex> lk(S.cfg_m);
+                next_cfg = S.meteor_det_cfg;
+                next_pre = S.meteor_pre_roll_frames;
+                auto_rec.post_roll_s = S.meteor_post_roll_s;
+                auto_rec.max_duration_s = S.meteor_max_duration_s;
+                auto_rec.cooldown_s = S.meteor_cooldown_s;
+            }
+            meteor_worker.set_config(next_cfg);
+            pre_roll.set_config(PreRollConfig{next_pre, 256ULL * 1024ULL * 1024ULL});
+            cur_meteor_cfg_ver = m_ver;
+        }
+
+        uint64_t m_rst = S.meteor_reset_ver.load(std::memory_order_acquire);
+        if (m_rst != cur_meteor_reset_ver) {
+            meteor_worker.request_reset();
+            pre_roll.clear();
+            auto_rec.reset();
+            meteor_active_state = false;
+            meteor_triggered_edge = false;
+            meteor_warmup_left = 15;
+            S.meteor_active_detect.store(false);
+            S.meteor_post_roll_left_s.store(0.0);
+            S.meteor_fpack_fallback_fits.store(false, std::memory_order_release);
+            cur_meteor_reset_ver = m_rst;
+        }
+
+        bool want_meteor = S.meteor_auto_enabled.load(std::memory_order_acquire);
+        if (want_meteor && !meteor_worker_started) {
+            meteor_worker.start();
+            meteor_worker_started = true;
+            meteor_warmup_left = 15;
+        } else if (!want_meteor && meteor_worker_started) {
+            if (auto_rec.is_auto && S.rec_active.load()) {
+                stop_recording("meteor off");
+                pre_roll.clear();
+            }
+            meteor_worker.stop();
+            meteor_worker_started = false;
+            meteor_active_state = false;
+            meteor_triggered_edge = false;
+            pre_roll.clear();
+            S.meteor_active_detect.store(false);
+            S.meteor_auto_rec_active.store(false);
+            S.meteor_post_roll_left_s.store(0.0);
+        }
+
+        if (S.meteor_dry_run.load(std::memory_order_acquire) && auto_rec.is_auto && S.rec_active.load()) {
+            stop_recording("dry run");
+            pre_roll.clear();
+        }
+
         int wt = S.want_type.load(std::memory_order_relaxed);
         uint64_t rv = S.roi_ver.load(std::memory_order_relaxed);
         if (wt != cur_type || rv != cur_roi_ver) {
             if (rec_was_active) stop_recording(wt != cur_type ? "format changed" : "ROI changed");
+            pre_roll.clear();
+            auto_rec.reset();
+            meteor_worker.request_reset();
+            meteor_active_state = false;
+            meteor_triggered_edge = false;
+            meteor_warmup_left = 15;
 
             RoiRect next_roi{};
             {
@@ -1077,12 +1533,14 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 continue;
             }
             cur_type = wt;
+            cur_wb_ver = 0;  // re-apply hardware WB after a stream restart
             cur_roi_ver = rv;
             cur_roi = next_roi;
             cur_w = (cur_roi.active && cur_roi.w > 0) ? cur_roi.w : MAX_W;
             cur_h = (cur_roi.active && cur_roi.h > 0) ? cur_roi.h : MAX_H;
             running = true;
             std::fill(buf.begin(), buf.end(), 0);
+            { std::lock_guard<std::mutex> lk(S.probe.m); S.probe.clear_locked(); }
             {
                 std::lock_guard<std::mutex> lk(S.m);
                 std::fill(S.frame.begin(), S.frame.end(), 0);
@@ -1099,41 +1557,68 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             }
         }
 
-        long g = S.gain.load(), ex = S.exposure_us.load();
+        {
+            const auto t = std::chrono::steady_clock::now();
+            if (t - last_temp_tp >= std::chrono::seconds(2)) {
+                last_temp_tp = t;
+                temp_ok = cam->get_temperature(temp_c);
+            }
+        }
+
+        long g = S.gain.load(), off = S.offset.load(), ex = S.exposure_us.load();
+        if (ex != cur_exp || g != cur_gain || (dev.offset_caps.ok && off != cur_offset)) {
+            std::lock_guard<std::mutex> lk(S.probe.m);
+            S.probe.clear_locked();
+        }
         if (ex != cur_exp) {
             int ec = 0;
             cam->set_exposure(ex, ec);
             cur_exp = ex;
-            have_last_frame_tp = false;
+            meteor_warmup_left = 15;
+            meteor_triggered_edge = false;
         }
         if (g != cur_gain) {
             int ec = 0;
             if (cam->set_gain(g, ec)) {
                 cur_gain = g;
                 gain_err_logged = false;
+                meteor_warmup_left = 15;
+                meteor_triggered_edge = false;
             } else if (!gain_err_logged) {
                 std::fprintf(stderr, "Set GAIN(%ld) error %d\n", g, ec);
                 gain_err_logged = true;
             }
         }
+        if (dev.offset_caps.ok && off != cur_offset) {
+            int ec = 0;
+            if (cam->set_offset(off, ec)) {
+                cur_offset = off;
+                offset_err_logged = false;
+                meteor_warmup_left = 15;
+                meteor_triggered_edge = false;
+            } else if (!offset_err_logged) {
+                std::fprintf(stderr, "Set OFFSET(%ld) error %d\n", off, ec);
+                offset_err_logged = true;
+            }
+        }
 
         uint64_t wbv = S.wb_ver.load();
-        if (wbv != cur_wb_ver && dev.is_color) {
-            bool awb = S.auto_wb.load();
-            double r = S.wb_r.load();
-            double gr = S.wb_g.load();
-            double b = S.wb_b.load();
-            int ec = 0;
-            if (dev.supports_auto_wb) {
-                cam->set_auto_wb(awb, ec);
-            }
-            if (!awb && (dev.wb_r_caps.ok || dev.wb_g_caps.ok || dev.wb_b_caps.ok)) {
-                long sr = scale_wb_to_caps(r,  dev.wb_r_caps, dev.wb_r_caps.ok ? (double)dev.wb_r_caps.def : 1.0);
-                long sg = scale_wb_to_caps(gr, dev.wb_g_caps, dev.wb_g_caps.ok ? (double)dev.wb_g_caps.def : 1.0);
-                long sb = scale_wb_to_caps(b,  dev.wb_b_caps, dev.wb_b_caps.ok ? (double)dev.wb_b_caps.def : 1.0);
-                cam->set_wb_channels(sr, sg, sb, ec);
+        if (wbv != cur_wb_ver) {
+            if (dev.is_color && (dev.wb_r_caps.ok || dev.wb_g_caps.ok || dev.wb_b_caps.ok)) {
+                int ec = 0;
+                if (!cam->set_wb_channels(S.wb_r.load(), S.wb_g.load(), S.wb_b.load(), ec)) {
+                    std::fprintf(stderr, "Set WB error %d\n", ec);
+                }
+                meteor_warmup_left = 15;
+                meteor_triggered_edge = false;
             }
             cur_wb_ver = wbv;
+            {
+                std::lock_guard<std::mutex> lk(S.probe.m);
+                S.probe.clear_locked();  // new gains, new average
+            }
+            S.wb_applied_seq.store(S.seq);
+            S.wb_applied_ver.store(wbv);
         }
 
         bool want_rec = S.rec_active.load();
@@ -1146,6 +1631,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 prefix_str = S.file_prefix;
                 meta.focal_mm = S.focal_mm;
                 meta.pixel_size_um = S.pixel_size_um;
+                fill_camera_meta();
             }
             fs::path dir_path(dir_str.empty() ? "./camera-images" : dir_str);
             std::error_code ec;
@@ -1168,7 +1654,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             S.rec_est_dropped.store(0);
             S.rec_elapsed_s.store(0.0);
             rec_start_tp = std::chrono::steady_clock::now();
-            have_last_frame_tp = false;
+            drop_base = cam->get_dropped_frames();
             refresh_free_space(rec_start_tp);
             space_checked_on_start = true;
             rec_was_active = true;
@@ -1180,18 +1666,19 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 S.rec_active.store(false);
                 rec_was_active = false;
                 space_checked_on_start = false;
-            } else if (fmt == REC_SER) {
+            } else if (is_stream_format(fmt)) {
                 WriteJob j;
                 j.kind = 0;
                 j.rec_gen = cur_rec_gen;
-                j.fmt = REC_SER;
+                j.fmt = fmt;
                 j.img_type = cur_type;
                 j.W = cur_w; j.H = cur_h;
                 j.is_color = dev.is_color;
                 j.bayer = dev.bayer;
                 j.model_name = dev.model_name;
                 j.dir_path = dir_path;
-                j.base_name = make_base_filename(dev.model_name, dev.serial_number, prefix_str);
+                j.base_name = frame_name(prefix_str, unix_to_filetime_100ns(std::chrono::system_clock::now()));
+                fill_avi_job(j);
                 push_writer_job(std::move(j));
                 ser_session_open = true;
             } else {
@@ -1207,7 +1694,9 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 refresh_free_space(now_tp);
                 space_checked_on_start = true;
             }
-            if (S.stop_mode.load() == STOP_SECONDS) {
+            if (S.free_space_gb.load() >= 0.0 && S.free_space_gb.load() < 0.5) {
+                stop_recording("disk full");
+            } else if (!auto_rec.is_auto && S.stop_mode.load() == STOP_SECONDS) {
                 double el = std::chrono::duration<double>(now_tp - rec_start_tp).count();
                 S.rec_elapsed_s.store(el);
                 if (el >= S.target_seconds.load()) {
@@ -1228,9 +1717,9 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         if (buf.size() < max_bytes) buf.resize(max_bytes);
         size_t sz = (size_t)cur_w * cur_h * type_bytes_per_pixel(cur_type);
         int exp_ms = (int)std::clamp<long>(cur_exp / 1000L, 1L, 60000L);
-        int waitms = S.rec_active.load(std::memory_order_relaxed)
-            ? std::clamp(exp_ms * 2 + 200, 250, 5000)
-            : std::clamp(exp_ms + 50, 100, 250);
+        // Short waits so that an ROI switch starts at once; a long exposure
+        // simply takes several calls.
+        int waitms = std::clamp(exp_ms * 2 + 20, 30, 50);
         int sdk_err = 0;
 
         int gr = cam->get_frame(buf.data(), (long)sz, waitms, sdk_err);
@@ -1243,20 +1732,140 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
 
             auto frame_tp = std::chrono::steady_clock::now();
             int64_t frame_ts = unix_to_filetime_100ns(std::chrono::system_clock::now());
-            if (S.rec_active.load()) {
-                if (have_last_frame_tp) {
-                    double dt_f = std::chrono::duration<double>(frame_tp - last_frame_tp).count();
-                    double exp_s = std::max(0.002, (double)cur_exp / 1e6);
-                    if (dt_f > exp_s * 1.9 + 0.02) {
-                        long est = (long)std::llround(dt_f / exp_s) - 1;
-                        if (est > 0) S.rec_est_dropped.fetch_add(est);
-                    }
+            uint64_t cur_seq_snap = S.seq + 1;
+
+            bool queue_pressure = false;
+            {
+                size_t qlen = S.writer_queue_len.load(std::memory_order_relaxed);
+                size_t qcap = std::max<size_t>(1, S.writer_queue_cap.load(std::memory_order_relaxed));
+                queue_pressure = (qlen * 100 >= qcap * 95);
+            }
+
+            bool frame_in_preroll_queue = false;  // current frame already queued from pre-roll
+
+            if (want_meteor && meteor_worker_started) {
+                const bool dry_run = S.meteor_dry_run.load(std::memory_order_acquire);
+                const bool is_16 = (cur_type != CAM_FMT_RAW8);
+                const int bits = type_bits(cur_type);
+                meteor_worker.submit(buf.data(), sz, cur_w, cur_h, bits, is_16,
+                                     cur_seq_snap, cur_roi_ver, frame_ts);
+
+                MeteorDecision dec{};
+                if (meteor_worker.poll_decision(dec)) {
+                    meteor_active_state = dec.active;
+                    meteor_triggered_edge = dec.triggered;
+                    S.meteor_active_detect.store(dec.active);
+                    S.meteor_active_cells.store(dec.active_cells);
+                    S.meteor_last_score.store(dec.score);
                 }
-                last_frame_tp = frame_tp;
-                have_last_frame_tp = true;
+                uint64_t wd = meteor_worker.take_dropped();
+                if (wd > 0) S.meteor_worker_dropped.fetch_add(wd, std::memory_order_relaxed);
+
+                if (meteor_warmup_left > 0) {
+                    --meteor_warmup_left;
+                    meteor_triggered_edge = false;
+                }
+
+                if (!S.rec_active.load() && !dry_run) {
+                    pre_roll.push(buf.data(), sz, cur_type, cur_w, cur_h, cur_exp, cur_gain, frame_ts);
+                }
+
+                const bool in_cooldown = (frame_tp < auto_rec.cooldown_until_tp);
+                const bool manual_rec = S.rec_active.load() && !auto_rec.is_auto;
+
+                if (dry_run) {
+                    if (meteor_triggered_edge) {
+                        S.meteor_events.fetch_add(1);
+                        meteor_triggered_edge = false;
+                    }
+                    S.meteor_auto_rec_active.store(false);
+                    S.meteor_post_roll_left_s.store(0.0);
+                } else if (!manual_rec && !in_cooldown && meteor_triggered_edge && !rec_was_active && !queue_pressure) {
+                    std::string dir_str, prefix_str;
+                    {
+                        std::lock_guard<std::mutex> lk(S.cfg_m);
+                        dir_str = S.out_dir;
+                        prefix_str = S.file_prefix;
+                        meta.focal_mm = S.focal_mm;
+                        meta.pixel_size_um = S.pixel_size_um;
+                        fill_camera_meta();
+                    }
+                    fs::path dir_path(dir_str.empty() ? "./camera-images" : dir_str);
+                    std::error_code ec;
+                    fs::create_directories(dir_path, ec);
+
+                    size_t cap = compute_queue_capacity((size_t)cur_w * cur_h * type_bytes_per_pixel(cur_type));
+                    S.writer_queue_cap.store(cap);
+
+                    cur_rec_gen = S.rec_gen.fetch_add(1) + 1;
+                    rec_enqueued = 0;
+                    S.rec_saved.store(0);
+                    S.rec_dropped.store(0);
+                    S.rec_est_dropped.store(0);
+                    S.rec_elapsed_s.store(0.0);
+                    rec_start_tp = frame_tp;
+                    drop_base = cam->get_dropped_frames();
+                    rec_was_active = true;
+                    auto_rec.arm(frame_tp);
+                    S.meteor_auto_rec_active.store(true);
+                    S.meteor_events.fetch_add(1);
+                    S.rec_active.store(true);
+
+                    auto drained = pre_roll.drain();
+                    frame_in_preroll_queue = !drained.empty();
+                    std::string base_name = frame_name(prefix_str, frame_ts);
+                    int fmt = S.rec_format.load();
+
+                    if (is_stream_format(fmt)) {
+                        WriteJob open_j;
+                        open_j.kind = 0;
+                        open_j.rec_gen = cur_rec_gen;
+                        open_j.fmt = fmt;
+                        open_j.img_type = cur_type;
+                        open_j.W = cur_w; open_j.H = cur_h;
+                        open_j.is_color = dev.is_color;
+                        open_j.bayer = dev.bayer;
+                        open_j.model_name = dev.model_name;
+                        open_j.dir_path = dir_path;
+                        open_j.base_name = base_name;
+                        fill_avi_job(open_j);
+                        push_writer_job(std::move(open_j));
+                        ser_session_open = true;
+                    }
+
+                    for (auto& pf : drained) {
+                        WriteJob pj;
+                        pj.kind = 1;
+                        pj.rec_gen = cur_rec_gen;
+                        pj.fmt = fmt;
+                        pj.img_type = pf.img_type;
+                        pj.W = pf.width; pj.H = pf.height;
+                        pj.exp_us = pf.exp_us;
+                        pj.gain = pf.gain;
+                        pj.ts_filetime_100ns = pf.ts_filetime_100ns;
+                        pj.is_color = dev.is_color;
+                        pj.bayer = dev.bayer;
+                        pj.meta = meta;
+                        pj.model_name = dev.model_name;
+                        pj.dir_path = dir_path;
+                        pj.base_name = is_stream_format(fmt)
+                            ? base_name
+                            : frame_name(prefix_str, pf.ts_filetime_100ns);
+                        pj.data = std::move(pf.data);
+                        if (push_writer_job(std::move(pj), !is_stream_format(fmt))) ++rec_enqueued;
+                        else S.rec_dropped.fetch_add(1);
+                    }
+                    meteor_triggered_edge = false;
+                }
+            }
+
+            if (S.rec_active.load()) {
+                if (std::chrono::duration<double>(frame_tp - last_drop_tp).count() >= 0.5) {
+                    update_skip();
+                    last_drop_tp = frame_tp;
+                }
 
                 int fmt = S.rec_format.load();
-                int fq = S.fpack_q.load();
                 std::string dir_str;
                 std::string prefix_str;
                 {
@@ -1265,40 +1874,62 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                     prefix_str = S.file_prefix;
                     meta.focal_mm = S.focal_mm;
                     meta.pixel_size_um = S.pixel_size_um;
+                    fill_camera_meta();
                 }
 
-                WriteJob j;
-                j.kind = 1;
-                j.rec_gen = cur_rec_gen;
-                j.fmt = fmt;
-                j.fpack_q = fq;
-                j.img_type = cur_type;
-                j.W = cur_w; j.H = cur_h;
-                j.exp_us = cur_exp;
-                j.gain = cur_gain;
-                j.ts_filetime_100ns = frame_ts;
-                j.is_color = dev.is_color;
-                j.bayer = dev.bayer;
-                j.meta = meta;
-                j.model_name = dev.model_name;
-                j.dir_path = fs::path(dir_str.empty() ? "./camera-images" : dir_str);
-                j.base_name = make_base_filename(dev.model_name, dev.serial_number, prefix_str);
-                j.data.assign(buf.begin(), buf.begin() + (ptrdiff_t)sz);
+                if (!frame_in_preroll_queue) {
+                    WriteJob j;
+                    j.kind = 1;
+                    j.rec_gen = cur_rec_gen;
+                    j.fmt = fmt;
+                    j.img_type = cur_type;
+                    j.W = cur_w; j.H = cur_h;
+                    j.exp_us = cur_exp;
+                    j.gain = cur_gain;
+                    j.ts_filetime_100ns = frame_ts;
+                    j.is_color = dev.is_color;
+                    j.bayer = dev.bayer;
+                    j.meta = meta;
+                    j.model_name = dev.model_name;
+                    j.dir_path = fs::path(dir_str.empty() ? "./camera-images" : dir_str);
+                    j.base_name = frame_name(prefix_str, frame_ts);
+                    j.data.assign(buf.begin(), buf.begin() + (ptrdiff_t)sz);
 
-                if (push_writer_job(std::move(j))) {
-                    ++rec_enqueued;
-                } else {
-                    S.rec_dropped.fetch_add(1);
-                    std::lock_guard<std::mutex> lk(S.cfg_m);
-                    S.status_msg = "Write queue full! Frame dropped";
+                    if (push_writer_job(std::move(j), !is_stream_format(fmt))) {
+                        ++rec_enqueued;
+                    } else {
+                        S.rec_dropped.fetch_add(1);
+                        std::lock_guard<std::mutex> lk(S.cfg_m);
+                        S.status_msg = "Write queue full! Frame dropped";
+                    }
                 }
 
                 double el = std::chrono::duration<double>(frame_tp - rec_start_tp).count();
                 S.rec_elapsed_s.store(el);
-                if (S.stop_mode.load() == STOP_FRAMES && rec_enqueued >= S.target_frames.load()) {
-                    stop_recording("frames");
-                } else if (S.stop_mode.load() == STOP_SECONDS && el >= S.target_seconds.load()) {
-                    stop_recording("time");
+
+                if (auto_rec.is_auto) {
+                    if (meteor_active_state) auto_rec.last_active_tp = frame_tp;
+                    double quiet_s = std::chrono::duration<double>(frame_tp - auto_rec.last_active_tp).count();
+                    double left_s = std::max(0.0, auto_rec.post_roll_s - quiet_s);
+                    S.meteor_post_roll_left_s.store(meteor_active_state ? auto_rec.post_roll_s : left_s);
+
+                    const char* stop_reason = nullptr;
+                    if (queue_pressure) stop_reason = "queue pressure";
+                    else if (!meteor_active_state && quiet_s >= auto_rec.post_roll_s) stop_reason = "post-roll";
+                    else if (el >= auto_rec.max_duration_s) stop_reason = "max duration";
+
+                    if (stop_reason) {
+                        stop_recording(stop_reason);
+                        auto_rec.cooldown_until_tp = frame_tp +
+                            std::chrono::milliseconds((int64_t)(auto_rec.cooldown_s * 1000.0));
+                        pre_roll.clear();
+                    }
+                } else {
+                    if (S.stop_mode.load() == STOP_FRAMES && rec_enqueued >= S.target_frames.load()) {
+                        stop_recording("frames");
+                    } else if (S.stop_mode.load() == STOP_SECONDS && el >= S.target_seconds.load()) {
+                        stop_recording("time");
+                    }
                 }
             }
 
@@ -1313,6 +1944,14 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
                 S.seq++;
             }
             S.captured.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(S.probe.m);
+                const int px = S.probe.x - (cur_roi.active ? cur_roi.x : 0);
+                const int py = S.probe.y - (cur_roi.active ? cur_roi.y : 0);
+                if (S.probe.x >= 0 && px >= 0 && py >= 0 && px < cur_w && py < cur_h) {
+                    S.probe.push_locked(read_pixel_raw(buf, cur_type, cur_w, cur_h, px, py));
+                }
+            }
         } else if (gr == 0) {
             S.timeouts.fetch_add(1, std::memory_order_relaxed);
         } else {
@@ -1331,22 +1970,25 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         S.writer_queue_len.store(S.wq.size());
         S.wq_cv.notify_one();
     }
+    if (meteor_worker_started) meteor_worker.stop();
     if (running) cam->stop_capture();
 }
 
 // ============================================================================
-// Fast 2x2 debayer/mono -> RGB24, WB, RAW Stretch/STF, clipping, and stats
+// Fast 2x2 debayer/mono -> RGB24, Auto WB measurement, RAW Stretch/STF, clipping, and stats
 // ============================================================================
 
-struct WbGains {
+// Gray-world channel ratios measured on RAW data (which already includes the
+// camera's hardware WB). 1.0 means the channel matches green.
+struct WbRatios {
     double r = 1.0;
-    double g = 1.0;
     double b = 1.0;
+    bool valid = false;
 };
 
 template <typename T>
-static WbGains compute_auto_wb_gains(const T* src, int W, int H, int rx, int ry, int bx, int by, double max_val) {
-    WbGains out{1.0, 1.0, 1.0};
+static WbRatios compute_wb_ratios(const T* src, int W, int H, int rx, int ry, int bx, int by, double max_val) {
+    WbRatios out;
     if (!src || W < 4 || H < 4) return out;
 
     double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
@@ -1373,39 +2015,29 @@ static WbGains compute_auto_wb_gains(const T* src, int W, int H, int rx, int ry,
     double mean_r = sum_r / (double)cnt_r;
     double mean_g = sum_g / (double)cnt_g;
     double mean_b = sum_b / (double)cnt_b;
-    if (mean_r < 1.0 || mean_g < 1.0 || mean_b < 1.0) return out;
+    // Too dark to judge colour: hold the current gains.
+    if (mean_r < 1.0 || mean_b < 1.0 || mean_g < max_val * 0.02) return out;
 
     out.r = std::clamp(mean_g / mean_r, 0.25, 4.0);
-    out.g = 1.0;
     out.b = std::clamp(mean_g / mean_b, 0.25, 4.0);
+    out.valid = true;
     return out;
 }
 
-struct RawStretchParams {
-    bool valid = false;
-    double lo = 0.0;
-    double hi = 255.0;
-    double m  = 0.5;
-    bool use_mtf = false;
-};
-
-static uint8_t eval_raw_stretch_u8(double v, const RawStretchParams& p) {
-    if (p.hi <= p.lo) return 0;
-    double t = (v - p.lo) / (p.hi - p.lo);
-    if (t <= 0.0) return 0;
-    if (t >= 1.0) return 255;
-    if (!p.use_mtf) {
-        return (uint8_t)std::clamp(t * 255.0, 0.0, 255.0);
-    }
-    double denom = (p.m + 2.0 * t - 1.0);
-    if (std::abs(denom) < 1e-12) return 0;
-    double y = ((p.m - 1.0) * t) / denom;
-    return (uint8_t)std::clamp(y * 255.0, 0.0, 255.0);
+// One damped step of the hardware gain towards a neutral ratio.
+static long next_wb_value(long cur, double ratio, const Caps& c) {
+    if (!c.ok || std::abs(ratio - 1.0) < 0.02) return cur;
+    const double base = (double)std::max(1L, cur);
+    long next = std::llround(base * std::pow(ratio, 0.7));
+    if (next == cur && std::abs(base * (ratio - 1.0)) > 0.6) next += (ratio > 1.0) ? 1 : -1;
+    return std::clamp(next, c.min, c.max);
 }
 
 template <typename T>
 static RawStretchParams compute_raw_stretch_params(const T* src, int W, int H, int bits,
-                                                   PreviewMode mode) {
+                                                   PreviewMode mode,
+                                                   std::vector<double>& sample_buf,
+                                                   std::vector<double>& work_buf) {
     RawStretchParams p;
     p.use_mtf = (mode == PREV_AUTO_STF);
     const size_t npix = (size_t)W * H;
@@ -1414,18 +2046,18 @@ static RawStretchParams compute_raw_stretch_params(const T* src, int W, int H, i
     const double max_adu = (double)((1u << std::clamp(bits, 1, 16)) - 1u);
     const size_t step = std::max<size_t>(1, npix / 65536);
 
-    std::vector<double> s;
-    s.reserve(npix / step + 1);
+    sample_buf.clear();
+    sample_buf.reserve(npix / step + 1);
     for (size_t i = 0; i < npix; i += step) {
-        s.push_back((double)src[i]);
+        sample_buf.push_back((double)src[i]);
     }
-    if (s.size() < 8) { p.lo = 0.0; p.hi = max_adu; p.valid = true; return p; }
+    if (sample_buf.size() < 8) { p.lo = 0.0; p.hi = max_adu; p.valid = true; return p; }
 
     auto at_pct = [&](double pct) -> double {
-        std::vector<double> tmp = s;
-        size_t idx = (size_t)std::clamp(pct * (double)(tmp.size() - 1), 0.0, (double)(tmp.size() - 1));
-        std::nth_element(tmp.begin(), tmp.begin() + idx, tmp.end());
-        return tmp[idx];
+        work_buf = sample_buf;
+        size_t idx = (size_t)std::clamp(pct * (double)(work_buf.size() - 1), 0.0, (double)(work_buf.size() - 1));
+        std::nth_element(work_buf.begin(), work_buf.begin() + idx, work_buf.end());
+        return work_buf[idx];
     };
 
     if (mode == PREV_STRETCH) {
@@ -1437,11 +2069,11 @@ static RawStretchParams compute_raw_stretch_params(const T* src, int W, int H, i
     }
 
     double med = at_pct(0.50);
-    std::vector<double> devs(s.size());
-    for (size_t i = 0; i < s.size(); ++i) devs[i] = std::abs(s[i] - med);
-    size_t mid = devs.size() / 2;
-    std::nth_element(devs.begin(), devs.begin() + mid, devs.end());
-    double sigma = std::max(1.0, devs[mid] * 1.4826);
+    work_buf.resize(sample_buf.size());
+    for (size_t i = 0; i < sample_buf.size(); ++i) work_buf[i] = std::abs(sample_buf[i] - med);
+    size_t mid = work_buf.size() / 2;
+    std::nth_element(work_buf.begin(), work_buf.begin() + mid, work_buf.end());
+    double sigma = std::max(1.0, work_buf[mid] * 1.4826);
 
     p.lo = std::max(0.0, med - 2.8 * sigma);
     double p_hi = at_pct(0.998);
@@ -1459,8 +2091,8 @@ template <typename T>
 static void process_half_frame(const T* __restrict__ src, int W, int H, int bits, int shift,
                                int rx, int ry, int bx, int by, bool is_color,
                                PreviewMode mode, const RawStretchParams& sp,
-                               const WbGains& wb,
                                uint8_t* __restrict__ dst, int pitch,
+                               bool want_clip,
                                std::vector<uint8_t>& clip_mask_out,
                                int& clip_w_out, int& clip_h_out) {
     if (!src || !dst || W < 2 || H < 2 || pitch <= 0) {
@@ -1479,20 +2111,21 @@ static void process_half_frame(const T* __restrict__ src, int W, int H, int bits
 
     clip_w_out = w2;
     clip_h_out = h2;
-    clip_mask_out.assign((size_t)w2 * h2, 0);
+    if (want_clip) {
+        size_t need = (size_t)w2 * h2;
+        if (clip_mask_out.size() != need) clip_mask_out.resize(need);
+    }
 
     if (!is_color) {
         for (int y = 0; y < h2; ++y) {
             const T* r0 = src + (size_t)(y << 1) * W;
             const T* r1 = r0 + W;
             uint8_t* o = dst + (size_t)y * pitch;
-            uint8_t* cm = clip_mask_out.data() + (size_t)y * w2;
+            uint8_t* cm = want_clip ? (clip_mask_out.data() + (size_t)y * w2) : nullptr;
             for (int x = 0; x < w2; ++x) {
                 const int x2 = x << 1;
                 uint32_t p0 = r0[x2], p1 = r0[x2 + 1], p2 = r1[x2], p3 = r1[x2 + 1];
-                if (p0 >= sat_thr || p1 >= sat_thr || p2 >= sat_thr || p3 >= sat_thr) {
-                    cm[x] = 1;
-                }
+                if (cm) cm[x] = (p0 >= sat_thr || p1 >= sat_thr || p2 >= sat_thr || p3 >= sat_thr) ? 1u : 0u;
                 uint32_t sum4 = p0 + p1 + p2 + p3;
                 uint8_t v;
                 if (stretch) {
@@ -1514,32 +2147,23 @@ static void process_half_frame(const T* __restrict__ src, int W, int H, int bits
         const T* r0 = src + (size_t)(y << 1) * W;
         const T* r1 = r0 + W;
         uint8_t* o = dst + (size_t)y * pitch;
-        uint8_t* cm = clip_mask_out.data() + (size_t)y * w2;
+        uint8_t* cm = want_clip ? (clip_mask_out.data() + (size_t)y * w2) : nullptr;
         for (int x = 0; x < w2; ++x) {
             const int x2 = x << 1;
             uint32_t b[4] = {r0[x2], r0[x2 + 1], r1[x2], r1[x2 + 1]};
-            if (b[0] >= sat_thr || b[1] >= sat_thr || b[2] >= sat_thr || b[3] >= sat_thr) {
-                cm[x] = 1;
-            }
+            if (cm) cm[x] = (b[0] >= sat_thr || b[1] >= sat_thr || b[2] >= sat_thr || b[3] >= sat_thr) ? 1u : 0u;
             uint32_t R = b[ri];
             uint32_t B = b[bi];
             uint32_t G = (b[0] + b[1] + b[2] + b[3] - R - B) >> 1;
 
-            double Rd = (double)R * wb.r;
-            double Gd = (double)G * wb.g;
-            double Bd = (double)B * wb.b;
-
             if (stretch) {
-                o[0] = eval_raw_stretch_u8(Rd, sp);
-                o[1] = eval_raw_stretch_u8(Gd, sp);
-                o[2] = eval_raw_stretch_u8(Bd, sp);
+                o[0] = eval_raw_stretch_u8((double)R, sp);
+                o[1] = eval_raw_stretch_u8((double)G, sp);
+                o[2] = eval_raw_stretch_u8((double)B, sp);
             } else {
-                uint32_t r8 = (uint32_t)std::max(0.0, Rd) >> shift;
-                uint32_t g8 = (uint32_t)std::max(0.0, Gd) >> shift;
-                uint32_t b8 = (uint32_t)std::max(0.0, Bd) >> shift;
-                o[0] = (uint8_t)std::min<uint32_t>(r8, 255u);
-                o[1] = (uint8_t)std::min<uint32_t>(g8, 255u);
-                o[2] = (uint8_t)std::min<uint32_t>(b8, 255u);
+                o[0] = (uint8_t)std::min<uint32_t>(R >> shift, 255u);
+                o[1] = (uint8_t)std::min<uint32_t>(G >> shift, 255u);
+                o[2] = (uint8_t)std::min<uint32_t>(B >> shift, 255u);
             }
             o += 3;
         }
@@ -1659,21 +2283,15 @@ static void sample_stats(const std::vector<uint8_t>& raw, int type, size_t npix,
     mx = m;
 }
 
-struct FrameRingSample {
-    int type = CAM_FMT_RAW8;
-    int W = 0, H = 0;
-    std::vector<uint8_t> data;
-};
-
-static uint32_t read_pixel_raw(const FrameRingSample& f, int sx, int sy) {
-    if (sx < 0 || sx >= f.W || sy < 0 || sy >= f.H || f.data.empty()) return 0;
-    size_t idx = (size_t)sy * f.W + sx;
-    if (f.type == CAM_FMT_RAW8) {
-        if (f.data.size() <= idx) return 0;
-        return f.data[idx];
+static uint32_t read_pixel_raw(const std::vector<uint8_t>& raw, int type, int W, int H, int sx, int sy) {
+    if (sx < 0 || sx >= W || sy < 0 || sy >= H || raw.empty()) return 0;
+    size_t idx = (size_t)sy * W + sx;
+    if (type == CAM_FMT_RAW8) {
+        if (raw.size() <= idx) return 0;
+        return raw[idx];
     } else {
-        if (f.data.size() < (idx + 1) * 2) return 0;
-        const uint16_t* p = (const uint16_t*)f.data.data();
+        if (raw.size() < (idx + 1) * 2) return 0;
+        const uint16_t* p = (const uint16_t*)raw.data();
         return p[idx];
     }
 }
@@ -1810,7 +2428,6 @@ static void draw_full_sensor_hatch_overlay(SDL_Renderer* ren, const SDL_Rect& fu
                            std::max(clip_rect.y + 4, clip_rect.y + clip_rect.h - FONT10X16_H - 4));
     draw_text(ren, lbl_x, lbl_y, full_lbl, {95, 130, 165, 255}, 1);
 
-    SDL_SetRenderDrawBlendMode(ren, prev_blend);
     SDL_RenderSetClipRect(ren, nullptr);
 }
 
@@ -1915,57 +2532,113 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
 
     SDL_RenderSetClipRect(ren, &clip_rect);
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(ren, 8, 12, 18, 212);
+    SDL_SetRenderDrawColor(ren, 8, 12, 18, 224);
     SDL_RenderFillRect(ren, &clip_rect);
 
     const SDL_Color soft_blue{115, 175, 225, 255};
     const SDL_Color accent_blue{140, 200, 245, 255};
+    const SDL_Color param_amber{226, 186, 110, 255};
+    const SDL_Color param_header{245, 205, 125, 255};
 
-    int x = clip_rect.x + 36;
-    int y = clip_rect.y + 32;
+    const int margin_x = 24;
+    const int col_gap = 28;
+    int left_x = clip_rect.x + margin_x;
+    int col_w = (clip_rect.w - margin_x * 2 - col_gap) / 2;
+    int right_x = left_x + col_w + col_gap;
+    int y0 = clip_rect.y + 28;
     const int lh = FONT10X16_H + 5;
 
-    draw_text(ren, x, y, "FastCatch " FASTCATCH_VERSION " - Help", accent_blue, 1);
-    y += lh + 8;
+    if (col_w > 220) {
+        SDL_SetRenderDrawColor(ren, 55, 75, 100, 180);
+        SDL_RenderDrawLine(ren, right_x - col_gap / 2, clip_rect.y + 24,
+                           right_x - col_gap / 2, clip_rect.y + clip_rect.h - 42);
+    }
 
-    const char* lines[] = {
+    int y = y0;
+    draw_text(ren, left_x, y, "FastCatch " FASTCATCH_VERSION " - Help", accent_blue, 1);
+    y += lh + 6;
+
+    const char* left_lines[] = {
         "Live View & Navigation:",
-        "  Wheel          Zoom full frame (max 4x, ROI 8x)",
+        "  Wheel          Zoom (max 4x, ROI 8x)",
         "  Left Drag      Pan full-frame view",
-        "  R              Reset pan (zoom stays unchanged)",
-        "  Crosshair      Toggle center reticle (+ sensor center in ROI)",
-        "  Clip / G R B   Highlight pre-debayer clipped pixels",
-        "  L / S / A      Linear / Stretch / AutoSTF preview",
-        "  Auto WB / RGB  Auto white balance + manual R/G/B sliders",
+        "  R              Reset pan (zoom kept)",
+        "  Crosshair      Center reticle (+ sensor)",
+        "  Clip / G R B   Highlight clipped px",
+        "  L / S / A      Linear/Stretch/AutoSTF",
+        "  Auto WB / RGB  Camera WB gains, Def",
         "",
-        "ROI Controls (zoom & pan never change):",
-        "  Right Drag     Select new ROI (replaces old ROI)",
-        "  Double Click   Reset to full sensor frame",
-        "  Ctrl+LMB Drag  Temp full frame, shift ROI,",
-        "                 release LMB or Ctrl to apply",
-        "  Esc (drag)     Cancel ROI shift and restore ROI",
+        "ROI Controls (zoom & pan kept):",
+        "  Right Drag     Select new ROI",
+        "  Double Click   Reset to full sensor",
+        "  Ctrl+LMB Drag  Temp full frame, shift",
+        "  Esc (drag)     Cancel ROI shift",
         "",
-        "Camera & Recording:",
-        "  Exposure / Gain  Range buttons, slider, text box",
-        "  Up / Down        Adjust Gain (Shift: +-50)",
-        "  Left / Right     Step Exposure by current unit",
-        "  RAW Hi / Lo      Switch bit depth",
-        "  FITS/FIT.FZ/SER  Format and fpack q (Loss/q16/q8/q4)",
-        "  Start / Stop     Async recording with queue monitor",
+        "Camera, Recording & Meteors:",
+        "  Exposure/Gain  Range, slider, box",
+        "  offset         Camera offset (black lvl)",
+        "  Up / Down      Gain (Shift: +-50)",
+        "  Left / Right   Step exposure",
+        "  RAW Hi / Lo    Bit depth",
+        "  FITS/FZ/SER/AVI  Output format",
+        "  Loss / MJPG    AVI compression",
+        "  Auto Meteor    Pre/post-roll auto-rec",
+        "  DryRun         Detect only (no rec)",
+        "  Start / Stop   Async recording",
         "",
         "Keys & Config:",
-        "  H / Help btn     Toggle this help overlay",
-        "  Q / Esc / X      Save config and exit",
+        "  H / Help btn   Toggle help",
+        "  Q / Esc / X    Save config & exit",
     };
 
-    for (const char* ln : lines) {
-        if (y + FONT10X16_H > clip_rect.y + clip_rect.h - 36) break;
-        draw_text(ren, x, y, ln, soft_blue, 1);
+    for (const char* ln : left_lines) {
+        if (y + FONT10X16_H > clip_rect.y + clip_rect.h - 38) break;
+        draw_text(ren, left_x, y, ln, soft_blue, 1);
         y += lh;
     }
 
+    if (col_w > 220) {
+        int ry = y0;
+        draw_text(ren, right_x, ry, "Meteors & Logs Reference", param_header, 1);
+        ry += lh + 6;
+
+        const char* right_lines[] = {
+            "Meteors Controls:",
+            "  Pre     Pre-roll frames kept in RAM",
+            "  Post    Tail rec after signal ends",
+            "  Sig     Diff threshold (sigma)",
+            "  Cell    Min active grid cells",
+            "  Reset BG Clear background model",
+            "",
+            "Meteors Status Line:",
+            "  M:OFF/IDLE/DET/DRY/POST",
+            "  (Xs)    Post-roll time left",
+            "  c:N     Active detection cells",
+            "  s:X.X   Last detection score",
+            "  ev:N    Triggered events count",
+            "  wd:N    Worker frames dropped",
+            "  FITS!   fpack guard fallback",
+            "",
+            "Recording & Title Logs:",
+            "  S:N     Files/frames saved",
+            "  D:N     Queue/write drops",
+            "  Q:N/M   Writer queue len/cap",
+            "  El:Xs   Elapsed recording time",
+            "  Skip:N  Frames dropped by camera",
+            "  fps cam/view/max in title",
+            "  mean/max Sampled RAW stats",
+            "  px(x,y) value and average",
+        };
+
+        for (const char* ln : right_lines) {
+            if (ry + FONT10X16_H > clip_rect.y + clip_rect.h - 38) break;
+            draw_text(ren, right_x, ry, ln, param_amber, 1);
+            ry += lh;
+        }
+    }
+
     std::string cfg_line = "Config: " + cfg_name;
-    draw_text(ren, x, clip_rect.y + clip_rect.h - 30, cfg_line.c_str(), soft_blue, 1);
+    draw_text(ren, left_x, clip_rect.y + clip_rect.h - 30, cfg_line.c_str(), soft_blue, 1);
 
     SDL_RenderSetClipRect(ren, nullptr);
 }
@@ -1978,8 +2651,18 @@ struct TextBox {
     SDL_Rect rect{0, 0, 100, 24};
     std::string text;
     bool active = false;
+    bool enabled = true;
 
     void draw(SDL_Renderer* ren) const {
+        if (!enabled) {
+            SDL_SetRenderDrawColor(ren, 22, 25, 29, 255);
+            SDL_RenderFillRect(ren, &rect);
+            SDL_SetRenderDrawColor(ren, 48, 54, 62, 255);
+            SDL_RenderDrawRect(ren, &rect);
+            int ty = rect.y + std::max(1, (rect.h - FONT10X16_H) / 2);
+            draw_text(ren, rect.x + 5, ty, "n/a", {105, 114, 126, 255}, 1);
+            return;
+        }
         SDL_SetRenderDrawColor(ren, active ? 32 : 24, active ? 52 : 28, active ? 78 : 34, 255);
         SDL_RenderFillRect(ren, &rect);
         SDL_SetRenderDrawColor(ren, active ? 90 : 75, active ? 170 : 85, active ? 255 : 100, 255);
@@ -2021,10 +2704,10 @@ struct Slider {
         val = from_norm(t);
     }
 
-    void draw(SDL_Renderer* ren, SDL_Color fill_col = {65, 145, 235, 255}) const {
+    void draw(SDL_Renderer* ren, SDL_Color fill_col = {65, 145, 235, 255}, bool enabled = true) const {
         int cy = track.y + track.h / 2;
         SDL_Rect bar{track.x, cy - 3, track.w, 6};
-        SDL_SetRenderDrawColor(ren, 55, 62, 72, 255);
+        SDL_SetRenderDrawColor(ren, enabled ? 55 : 40, enabled ? 62 : 44, enabled ? 72 : 50, 255);
         SDL_RenderFillRect(ren, &bar);
 
         double t = to_norm(val);
@@ -2034,7 +2717,11 @@ struct Slider {
         SDL_RenderFillRect(ren, &fill);
 
         SDL_Rect knob{kx - 6, track.y + 3, 12, track.h - 6};
-        SDL_SetRenderDrawColor(ren, 225, 235, 245, 255);
+        if (enabled) {
+            SDL_SetRenderDrawColor(ren, 225, 235, 245, 255);
+        } else {
+            SDL_SetRenderDrawColor(ren, 105, 112, 122, 255);
+        }
         SDL_RenderFillRect(ren, &knob);
     }
 };
@@ -2046,7 +2733,7 @@ static bool point_in(int x, int y, const SDL_Rect& r) {
 static void draw_button(SDL_Renderer* ren, const SDL_Rect& r, const char* label,
                         bool active_state = false, SDL_Color accent = {45, 95, 155, 255},
                         SDL_Color idle = {36, 42, 50, 255}, SDL_Color border_idle = {85, 95, 110, 255},
-                        bool enabled = true) {
+                        bool enabled = true, SDL_Texture* cached_label_tex = nullptr) {
     SDL_Color bg = !enabled ? SDL_Color{24, 27, 32, 255} : (active_state ? accent : idle);
     SDL_Color bd = !enabled ? SDL_Color{45, 50, 58, 255} : (active_state ? SDL_Color{130, 195, 255, 255} : border_idle);
     SDL_Color fg = enabled ? SDL_Color{245, 248, 252, 255} : SDL_Color{105, 114, 126, 255};
@@ -2054,15 +2741,21 @@ static void draw_button(SDL_Renderer* ren, const SDL_Rect& r, const char* label,
     SDL_RenderFillRect(ren, &r);
     SDL_SetRenderDrawColor(ren, bd.r, bd.g, bd.b, bd.a);
     SDL_RenderDrawRect(ren, &r);
-    int text_w = (int)std::strlen(label) * (FONT10X16_W + 1);
-    int tx = r.x + std::max(4, (r.w - text_w) / 2);
-    int ty = r.y + std::max(1, (r.h - FONT10X16_H) / 2);
-    draw_text(ren, tx, ty, label, fg, 1);
+
+    if (cached_label_tex) {
+        draw_cached_text_rect(ren, cached_label_tex, r, fg);
+    } else {
+        int text_w = measure_text_width(label, 1);
+        int text_h = FONT10X16_H;
+        int tx = r.x + (r.w - text_w) / 2;
+        int ty = r.y + (r.h - text_h) / 2;
+        draw_text(ren, tx, ty, label, fg, 1);
+    }
 }
 
 static void draw_exit_button(SDL_Renderer* ren, const SDL_Rect& r, bool hover = false) {
-    SDL_Rect top_half{r.x + 3, r.y + 3, r.w - 6, r.h / 2 - 2};
-    SDL_Rect bot_half{r.x + 3, r.y + r.h / 2, r.w - 6, r.h - r.h / 2 - 3};
+    SDL_Rect top_half{r.x + 2, r.y + 2, r.w - 4, r.h / 2 - 1};
+    SDL_Rect bot_half{r.x + 2, r.y + r.h / 2, r.w - 4, r.h - r.h / 2 - 2};
     SDL_SetRenderDrawColor(ren, hover ? 150 : 122, hover ? 34 : 24, hover ? 52 : 38, 255);
     SDL_RenderFillRect(ren, &top_half);
     SDL_SetRenderDrawColor(ren, hover ? 115 : 88, hover ? 22 : 16, hover ? 36 : 26, 255);
@@ -2070,11 +2763,11 @@ static void draw_exit_button(SDL_Renderer* ren, const SDL_Rect& r, bool hover = 
 
     SDL_SetRenderDrawColor(ren, hover ? 245 : 205, hover ? 120 : 88, hover ? 140 : 108, 255);
     SDL_RenderDrawRect(ren, &r);
-    SDL_Rect inner{r.x + 3, r.y + 3, r.w - 6, r.h - 6};
+    SDL_Rect inner{r.x + 2, r.y + 2, r.w - 4, r.h - 4};
     SDL_SetRenderDrawColor(ren, hover ? 190 : 145, hover ? 65 : 48, hover ? 85 : 64, 255);
     SDL_RenderDrawRect(ren, &inner);
 
-    const int pad = std::max(10, r.w / 4);
+    const int pad = std::max(7, std::min(r.w, r.h) / 4);
     const int x0 = r.x + pad;
     const int y0 = r.y + pad;
     const int x1 = r.x + r.w - 1 - pad;
@@ -2097,31 +2790,37 @@ static void draw_exit_button(SDL_Renderer* ren, const SDL_Rect& r, bool hover = 
 }
 
 // ============================================================================
-// Camera selection at startup
+// Camera selection at startup (Svbony + ZWO)
 // ============================================================================
 
-static int select_camera_index(const std::vector<CameraDescriptor>& cams) {
-    if (cams.size() <= 1) return cams.empty() ? -1 : cams[0].index;
+struct CameraEntry {
+    ICameraBackend* backend = nullptr;
+    CameraDescriptor desc{};
+};
 
-    std::fprintf(stdout, "Found multiple cameras (%zu):\n", cams.size());
-    for (size_t i = 0; i < cams.size(); ++i) {
+static size_t select_camera_entry(const std::vector<CameraEntry>& entries) {
+    if (entries.size() <= 1) return 0;
+
+    std::fprintf(stdout, "Found multiple cameras (%zu):\n", entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
         std::fprintf(stdout, "  [%zu] %s - %s (SN: %s)\n",
-                     i, cams[i].backend_name.c_str(),
-                     cams[i].model_name.c_str(), cams[i].serial_number.c_str());
+                     i, entries[i].desc.backend_name.c_str(),
+                     entries[i].desc.model_name.c_str(),
+                     entries[i].desc.serial_number.c_str());
     }
-    std::fprintf(stdout, "Select camera index [0..%zu] (default 0): ", cams.size() - 1);
+    std::fprintf(stdout, "Select camera index [0..%zu] (default 0): ", entries.size() - 1);
     std::fflush(stdout);
 
     std::string line;
     if (!std::getline(std::cin, line) || line.empty()) {
-        return cams[0].index;
+        return 0;
     }
     try {
         size_t sel = std::stoul(line);
-        if (sel < cams.size()) return cams[sel].index;
+        if (sel < entries.size()) return sel;
     } catch (...) {}
     std::fprintf(stderr, "Invalid selection, using camera [0].\n");
-    return cams[0].index;
+    return 0;
 }
 
 // ============================================================================
@@ -2129,41 +2828,64 @@ static int select_camera_index(const std::vector<CameraDescriptor>& cams) {
 // ============================================================================
 
 int main() {
-    std::unique_ptr<ICameraBackend> cam = create_svbony_backend();
-    std::vector<CameraDescriptor> cams;
+    // Camera SDKs selected at build time (Makefile: SVB=0 / ZWO=0).
+    std::vector<std::unique_ptr<ICameraBackend>> backends;
+#ifndef FASTCATCH_NO_SVB
+    backends.push_back(create_svbony_backend());
+#endif
+#ifndef FASTCATCH_NO_ZWO
+    backends.push_back(create_zwo_backend());
+#endif
 
+    std::vector<CameraEntry> entries;
     for (int i = 0; i < 20; ++i) {
-        cams = cam->enumerate();
-        if (!cams.empty()) break;
+        entries.clear();
+        for (const auto& b : backends) {
+            for (const auto& d : b->enumerate()) entries.push_back({b.get(), d});
+        }
+        if (!entries.empty()) break;
         if (i == 0) std::fprintf(stderr, "No camera found, waiting up to 10s...\n");
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    if (cams.empty()) {
-        std::fprintf(stderr, "No camera found. Check USB / udev rules.\n");
+    if (entries.empty()) {
+        std::fprintf(stderr, "No camera found (Svbony/ZWO). Check USB / udev rules.\n");
         return 1;
     }
 
-    int chosen_idx = select_camera_index(cams);
-    if (chosen_idx < 0) return 1;
+    size_t chosen_pos = select_camera_entry(entries);
+    ICameraBackend* active_backend = entries[chosen_pos].backend;
+    int chosen_idx = entries[chosen_pos].desc.index;
 
     CameraDeviceInfo dev{};
     bool opened = false;
     for (int attempt = 0; attempt < 5; ++attempt) {
-        if (cam->open_camera(chosen_idx, dev)) {
+        if (active_backend->open_camera(chosen_idx, dev)) {
             opened = true;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     if (!opened) {
-        std::fprintf(stderr, "Failed to open camera at index %d\n", chosen_idx);
+        std::fprintf(stderr, "Failed to open camera [%s] id=%d\n",
+                     entries[chosen_pos].desc.backend_name.c_str(), chosen_idx);
         return 1;
     }
 
     const int MAX_W = dev.width;
     const int MAX_H = dev.height;
+    const bool wb_r_ok = dev.is_color && dev.wb_r_caps.ok;
+    const bool wb_g_ok = dev.is_color && dev.wb_g_caps.ok;  // ZWO has no green gain
+    const bool wb_b_ok = dev.is_color && dev.wb_b_caps.ok;
+    const bool any_wb_ch_ok = wb_r_ok || wb_g_ok || wb_b_ok;
+    const bool auto_wb_enabled = wb_r_ok || wb_b_ok;
+    const bool offset_ok = dev.offset_caps.ok;
+
     fs::path cfg_path = make_camera_cfg_path(dev.model_name, dev.serial_number);
     CameraConfig cfg = load_camera_config(cfg_path);
+
+    double init_pixel_um = (cfg.loaded && cfg.pixel_size_um > 0.0)
+        ? cfg.pixel_size_um
+        : (dev.pixel_size_um > 0.0 ? dev.pixel_size_um : 2.9);
 
     RoiRect init_roi{};
     if (cfg.loaded && cfg.roi_active) {
@@ -2175,8 +2897,9 @@ int main() {
     int cur_w = init_roi.active ? init_roi.w : MAX_W;
     int cur_h = init_roi.active ? init_roi.h : MAX_H;
 
-    std::fprintf(stdout, "FastCatch %s | Camera: %s (SN %s), sensor %dx%d, type: %s (%s), config: %s%s\n",
-                 FASTCATCH_VERSION, dev.model_name.c_str(), dev.serial_number.c_str(), MAX_W, MAX_H,
+    std::fprintf(stdout, "FastCatch %s | Camera: %s [%s] (SN %s), sensor %dx%d (px %.2fum), type: %s (%s), config: %s%s\n",
+                 FASTCATCH_VERSION, dev.model_name.c_str(), dev.backend_name.c_str(),
+                 dev.serial_number.c_str(), MAX_W, MAX_H, init_pixel_um,
                  dev.is_color ? "COLOR" : "MONO",
                  dev.is_color ? bayer_pattern_str(dev.bayer) : "N/A",
                  cfg_path.c_str(), cfg.loaded ? " (loaded)" : " (defaults)");
@@ -2184,6 +2907,9 @@ int main() {
     Shared S;
     S.frame.resize((size_t)MAX_W * MAX_H * 2);
     long init_gain = clampl(cfg.loaded ? cfg.gain : (dev.gain_caps.def ? dev.gain_caps.def : 100), dev.gain_caps);
+    long init_offset = offset_ok
+        ? clampl((cfg.loaded && cfg.has_offset) ? cfg.offset : dev.offset_caps.def, dev.offset_caps)
+        : 0L;
     long init_exp  = clampl(cfg.loaded ? cfg.exposure_us : 30000, dev.exp_caps);
     int init_type  = (cfg.loaded && (cfg.want_type == dev.high_raw_type ||
                                      cfg.want_type == dev.low_raw_type ||
@@ -2191,12 +2917,19 @@ int main() {
                          ? cfg.want_type : dev.default_raw_type;
 
     S.gain.store(init_gain);
+    S.offset.store(init_offset);
     S.exposure_us.store(init_exp);
     S.want_type.store(init_type);
-    S.auto_wb.store(dev.is_color ? cfg.auto_wb : false);
-    S.wb_r.store(cfg.wb_r);
-    S.wb_g.store(cfg.wb_g);
-    S.wb_b.store(cfg.wb_b);
+    auto init_wb = [](long saved, const Caps& c) {
+        return c.ok ? clampl(saved >= 0 ? saved : c.def, c) : 0L;
+    };
+    const long init_wb_r = init_wb(cfg.wb_r, dev.wb_r_caps);
+    const long init_wb_g = init_wb(cfg.wb_g, dev.wb_g_caps);
+    const long init_wb_b = init_wb(cfg.wb_b, dev.wb_b_caps);
+    S.auto_wb.store(auto_wb_enabled && cfg.auto_wb);
+    S.wb_r.store(init_wb_r);
+    S.wb_g.store(init_wb_g);
+    S.wb_b.store(init_wb_b);
     S.wb_ver.store(1);
     S.frame_type = init_type;
     S.frame_w = cur_w;
@@ -2204,20 +2937,45 @@ int main() {
     S.frame_roi = init_roi;
     S.active_roi = init_roi;
     S.roi_ver.store(1);
-    S.rec_format.store(std::clamp(cfg.rec_format, (int)REC_FITS, (int)REC_SER));
-    S.fpack_q.store(cfg.fpack_q);
+    S.rec_format.store(std::clamp(cfg.rec_format, (int)REC_FITS, (int)REC_AVI));
+#ifdef FASTCATCH_MJPEG
+    constexpr bool mjpeg_ok = true;
+#else
+    constexpr bool mjpeg_ok = false;
+#endif
+    S.avi_codec.store(mjpeg_ok ? cfg.avi_codec : (int)AVI_RAW);
     S.stop_mode.store(std::clamp(cfg.stop_mode, (int)STOP_FRAMES, (int)STOP_SECONDS));
     S.target_frames.store(cfg.target_frames);
     S.target_seconds.store(cfg.target_seconds);
     S.out_dir = cfg.out_dir;
     S.file_prefix = cfg.file_prefix;
     S.focal_mm = cfg.focal_mm;
-    S.pixel_size_um = cfg.pixel_size_um;
+    S.pixel_size_um = init_pixel_um;
     S.writer_queue_cap.store(compute_queue_capacity((size_t)cur_w * cur_h * type_bytes_per_pixel(init_type)));
     S.free_space_gb.store(query_free_space_gb(S.out_dir));
 
+    MeteorDetectorConfig init_det{};
+    init_det.grid_step = cfg.meteor_grid_step;
+    init_det.min_active_cells = cfg.meteor_min_cells;
+    init_det.min_cluster_cells = cfg.meteor_min_cluster_cells;
+    init_det.diff_sigma = cfg.meteor_diff_sigma;
+    init_det.min_diff_norm = cfg.meteor_min_diff_norm;
+    init_det.min_bg_norm = cfg.meteor_min_bg_norm;
+    init_det.hold_frames = cfg.meteor_hold_frames;
+    {
+        std::lock_guard<std::mutex> lk(S.cfg_m);
+        S.meteor_det_cfg = init_det;
+        S.meteor_pre_roll_frames = (size_t)std::max(0, cfg.meteor_pre_roll_frames);
+        S.meteor_post_roll_s = cfg.meteor_post_roll_s;
+        S.meteor_max_duration_s = cfg.meteor_max_duration_s;
+        S.meteor_cooldown_s = cfg.meteor_cooldown_s;
+    }
+    S.meteor_auto_enabled.store(cfg.meteor_auto_enabled);
+    S.meteor_dry_run.store(cfg.meteor_dry_run);
+    S.meteor_cfg_ver.fetch_add(1);
+
     std::thread writer_thr(writer_loop, std::ref(S));
-    std::thread cap(capture_loop, cam.get(), std::cref(dev), std::ref(S));
+    std::thread cap(capture_loop, active_backend, std::cref(dev), std::ref(S));
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -2225,7 +2983,7 @@ int main() {
         cap.join();
         { std::lock_guard<std::mutex> lk(S.wq_m); S.writer_stop = true; S.wq_cv.notify_all(); }
         writer_thr.join();
-        cam->close_camera();
+        active_backend->close_camera();
         return 1;
     }
 
@@ -2233,10 +2991,16 @@ int main() {
     int tex_h = std::max(1, cur_h / 2);
     const int PANEL_W = 320;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-    SDL_Window* win = SDL_CreateWindow("FastCatch " FASTCATCH_VERSION, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       1280 + PANEL_W, 860, SDL_WINDOW_RESIZABLE);
+    SDL_Window* win = SDL_CreateWindow("FastCatch", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                       1280 + PANEL_W, 920, SDL_WINDOW_RESIZABLE);
     SDL_Renderer* ren = win ? SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED) : nullptr;
     if (!ren && win) ren = SDL_CreateRenderer(win, -1, 0);
+    std::vector<uint8_t> clip_mask;
+    int clip_w = 0, clip_h = 0;
+    bool tex_is_full_frame = false;   // what tex holds, not the current ROI mode
+    SDL_Texture* bg_tex = nullptr;    // last full frame, shown while switching
+    std::vector<uint8_t> bg_clip;
+    int bg_clip_w = 0, bg_clip_h = 0;
     SDL_Texture* tex = ren ? SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h) : nullptr;
     if (!win || !ren || !tex) {
         std::fprintf(stderr, "SDL init window/renderer/texture failed: %s\n", SDL_GetError());
@@ -2244,7 +3008,7 @@ int main() {
         cap.join();
         { std::lock_guard<std::mutex> lk(S.wq_m); S.writer_stop = true; S.wq_cv.notify_all(); }
         writer_thr.join();
-        cam->close_camera();
+        active_backend->close_camera();
         if (tex) SDL_DestroyTexture(tex);
         if (ren) SDL_DestroyRenderer(ren);
         if (win) SDL_DestroyWindow(win);
@@ -2252,11 +3016,24 @@ int main() {
         return 1;
     }
 
+    SDL_Texture* help_label_tex = create_scaled_text_texture(ren, "Help", 1.35);
+    SDL_Texture* panel_cache_tex = nullptr;
+    int panel_cache_h = 0;
+
     auto recreate_texture = [&](int fw, int fh) {
         int nw = std::max(1, fw / 2);
         int nh = std::max(1, fh / 2);
         if (nw == tex_w && nh == tex_h && tex) return;
-        if (tex) SDL_DestroyTexture(tex);
+        if (tex && tex_is_full_frame) {
+            if (bg_tex) SDL_DestroyTexture(bg_tex);
+            bg_tex = tex;
+            bg_clip = clip_mask;
+            bg_clip_w = clip_w;
+            bg_clip_h = clip_h;
+        } else if (tex) {
+            SDL_DestroyTexture(tex);
+        }
+        tex_is_full_frame = false;
         tex_w = nw;
         tex_h = nh;
         tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, tex_w, tex_h);
@@ -2266,18 +3043,19 @@ int main() {
     bayer_offsets(dev.bayer, rx, ry, bx, by);
 
     std::vector<uint8_t> disp((size_t)MAX_W * MAX_H * 2);
-    std::vector<uint8_t> clip_mask;
-    int clip_w = 0, clip_h = 0;
-    std::deque<FrameRingSample> recent_frames;
-    const size_t AVG_FRAMES_N = 10;
+    std::vector<double> stretch_sample_buf;
+    std::vector<double> stretch_work_buf;
 
     uint64_t last_seq = 0, last_cap = 0;
     int disp_type = init_type;
     RoiRect disp_roi = init_roi;
-    bool tex_is_full_frame = !disp_roi.active;
     bool have_frame = false;
     auto t_title = std::chrono::steady_clock::now();
+    auto reset_bg_flash_until = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     uint64_t shown = 0, last_shown = 0;
+    double cam_fps = 0.0, view_fps = 0.0;
+    uint32_t title_mean = 0, title_max = 0;
+    std::string title_shown;
 
     double zoom = std::clamp(cfg.zoom, 0.25, 8.0);
     double pan_x = cfg.pan_x, pan_y = cfg.pan_y;
@@ -2298,7 +3076,7 @@ int main() {
     PreviewMode full_stretch_mode = PREV_LINEAR;
     int full_stretch_type = -1;
 
-    WbGains smooth_wb{cfg.wb_r, cfg.wb_g, cfg.wb_b};
+    auto last_awb_tp = std::chrono::steady_clock::now();
 
     bool selecting_roi = false;
     int roi_drag_start_x = 0, roi_drag_start_y = 0;
@@ -2314,19 +3092,24 @@ int main() {
 
     Slider sl_exp{ {0, 0, 185, 24}, (double)r0_min, (double)std::max(r0_min + 1L, r0_max),
                    (double)std::max(r0_min, std::min(r0_max, init_exp)), false, false };
-    TextBox tb_exp{ {0, 0, 105, 24}, std::to_string(exp_us_to_range_units(init_exp, cur_exp_range, dev.exp_caps)), false };
+    TextBox tb_exp{ {0, 0, 105, 24}, std::to_string(exp_us_to_range_units(init_exp, cur_exp_range, dev.exp_caps)), false, true };
 
-    Slider sl_gain{ {0, 0, 185, 24}, (double)dev.gain_caps.min,
+    Slider sl_gain{ {0, 0, 128, 20}, (double)dev.gain_caps.min,
                     (double)std::max<long>(dev.gain_caps.min + 1, dev.gain_caps.max),
                     (double)init_gain, false, false };
-    TextBox tb_gain{ {0, 0, 105, 24}, std::to_string(init_gain), false };
+    TextBox tb_gain{ {0, 0, 56, 20}, std::to_string(init_gain), false, true };
+    int offset_label_x = 0, offset_label_y = 0;
+    TextBox tb_offset{ {0, 0, 52, 20}, offset_ok ? std::to_string(init_offset) : "n/a", false, offset_ok };
 
-    Slider sl_wb_r{ {0, 0, 215, 20}, 0.25, 4.0, cfg.wb_r, false, false };
-    Slider sl_wb_g{ {0, 0, 215, 20}, 0.25, 4.0, cfg.wb_g, false, false };
-    Slider sl_wb_b{ {0, 0, 215, 20}, 0.25, 4.0, cfg.wb_b, false, false };
+    Slider sl_wb_r{ {0, 0, 215, 20}, (double)dev.wb_r_caps.min,
+                    (double)std::max(dev.wb_r_caps.min + 1, dev.wb_r_caps.max), (double)init_wb_r, false, false };
+    Slider sl_wb_g{ {0, 0, 215, 20}, (double)dev.wb_g_caps.min,
+                    (double)std::max(dev.wb_g_caps.min + 1, dev.wb_g_caps.max), (double)init_wb_g, false, false };
+    Slider sl_wb_b{ {0, 0, 215, 20}, (double)dev.wb_b_caps.min,
+                    (double)std::max(dev.wb_b_caps.min + 1, dev.wb_b_caps.max), (double)init_wb_b, false, false };
 
-    TextBox tb_dir{ {0, 0, 276, 22}, S.out_dir, false };
-    TextBox tb_prefix{ {0, 0, 276, 22}, S.file_prefix, false };
+    TextBox tb_dir{ {0, 0, 276, 22}, S.out_dir, false, true };
+    TextBox tb_prefix{ {0, 0, 196, 22}, S.file_prefix, false, true };
     char focal_init[32], pixel_init[32], limit_init[32];
     std::snprintf(focal_init, sizeof(focal_init), "%.1f", S.focal_mm);
     std::snprintf(pixel_init, sizeof(pixel_init), "%.2f", S.pixel_size_um);
@@ -2335,19 +3118,27 @@ int main() {
     } else {
         std::snprintf(limit_init, sizeof(limit_init), "%.1f", S.target_seconds.load());
     }
-    TextBox tb_focal{ {0, 0, 134, 22}, focal_init, false };
-    TextBox tb_pixel{ {0, 0, 134, 22}, pixel_init, false };
-    TextBox tb_limit{ {0, 0, 114, 24}, limit_init, false };
+    TextBox tb_focal{ {0, 0, 134, 22}, focal_init, false, true };
+    TextBox tb_pixel{ {0, 0, 134, 22}, pixel_init, false, true };
+    TextBox tb_limit{ {0, 0, 114, 24}, limit_init, false, true };
+
+    Slider sl_m_preroll{ {0, 0, 205, 18}, 0.0, 30.0, (double)cfg.meteor_pre_roll_frames, false, false };
+    Slider sl_m_postroll{ {0, 0, 205, 18}, 0.5, 10.0, cfg.meteor_post_roll_s, false, false };
+    Slider sl_m_sigma{ {0, 0, 205, 18}, 2.0, 12.0, cfg.meteor_diff_sigma, false, false };
+    Slider sl_m_cells{ {0, 0, 205, 18}, 1.0, 16.0, (double)cfg.meteor_min_cells, false, false };
 
     SDL_Rect btn_exp_range[EXP_RANGE_COUNT]{};
     SDL_Rect btn_hi{}, btn_lo{};
     SDL_Rect btn_auto_wb{}, btn_wb_reset{};
     int wb_header_y = 0;
     SDL_Rect rec_box{};
-    SDL_Rect btn_fits{}, btn_fz{}, btn_ser{};
-    SDL_Rect btn_q_loss{}, btn_q_16{}, btn_q_8{}, btn_q_4{};
+    SDL_Rect btn_fits{}, btn_fz{}, btn_ser{}, btn_avi{};
+    SDL_Rect btn_avi_raw{}, btn_avi_min{}, btn_avi_max{};
+    int prefix_label_x = 0, prefix_label_y = 0;
     SDL_Rect btn_stop_frames{}, btn_stop_sec{};
     SDL_Rect btn_start{}, btn_stop{};
+    SDL_Rect meteor_box{};
+    SDL_Rect btn_meteor_auto{}, btn_meteor_dry{}, btn_meteor_reset{};
     SDL_Rect btn_crosshair{};
     SDL_Rect btn_clip{}, btn_clip_g{}, btn_clip_r{}, btn_clip_b{};
     SDL_Rect btn_prev_l{}, btn_prev_s{}, btn_prev_a{};
@@ -2356,13 +3147,31 @@ int main() {
     SDL_Rect btn_help{};
     SDL_Rect btn_exit{};
 
+    auto push_meteor_config_from_ui = [&]() {
+        int pre_f = (int)std::llround(sl_m_preroll.val);
+        double post_s = std::round(sl_m_postroll.val * 10.0) / 10.0;
+        double sig = std::round(sl_m_sigma.val * 10.0) / 10.0;
+        int cells = (int)std::llround(sl_m_cells.val);
+        {
+            std::lock_guard<std::mutex> lk(S.cfg_m);
+            S.meteor_det_cfg.min_active_cells = cells;
+            S.meteor_det_cfg.min_cluster_cells = std::clamp(std::min(cells, S.meteor_det_cfg.min_cluster_cells), 1, cells);
+            S.meteor_det_cfg.diff_sigma = sig;
+            S.meteor_pre_roll_frames = (size_t)std::max(0, pre_f);
+            S.meteor_post_roll_s = post_s;
+        }
+        S.meteor_cfg_ver.fetch_add(1);
+    };
+
     auto save_current_config = [&]() {
         CameraConfig out_cfg;
         out_cfg.gain = S.gain.load();
+        out_cfg.offset = S.offset.load();
+        out_cfg.has_offset = offset_ok;
         out_cfg.exposure_us = S.exposure_us.load();
         out_cfg.want_type = S.want_type.load();
         out_cfg.rec_format = S.rec_format.load();
-        out_cfg.fpack_q = S.fpack_q.load();
+        out_cfg.avi_codec = S.avi_codec.load();
         out_cfg.stop_mode = S.stop_mode.load();
         out_cfg.target_frames = S.target_frames.load();
         out_cfg.target_seconds = S.target_seconds.load();
@@ -2377,7 +3186,20 @@ int main() {
             out_cfg.roi_w = S.active_roi.w;
             out_cfg.roi_h = S.active_roi.h;
             out_cfg.roi_active = S.active_roi.active;
+            out_cfg.meteor_grid_step = S.meteor_det_cfg.grid_step;
+            out_cfg.meteor_min_cells = S.meteor_det_cfg.min_active_cells;
+            out_cfg.meteor_min_cluster_cells = S.meteor_det_cfg.min_cluster_cells;
+            out_cfg.meteor_diff_sigma = S.meteor_det_cfg.diff_sigma;
+            out_cfg.meteor_min_diff_norm = S.meteor_det_cfg.min_diff_norm;
+            out_cfg.meteor_min_bg_norm = S.meteor_det_cfg.min_bg_norm;
+            out_cfg.meteor_hold_frames = S.meteor_det_cfg.hold_frames;
+            out_cfg.meteor_pre_roll_frames = (int)S.meteor_pre_roll_frames;
+            out_cfg.meteor_post_roll_s = S.meteor_post_roll_s;
+            out_cfg.meteor_max_duration_s = S.meteor_max_duration_s;
+            out_cfg.meteor_cooldown_s = S.meteor_cooldown_s;
         }
+        out_cfg.meteor_auto_enabled = S.meteor_auto_enabled.load();
+        out_cfg.meteor_dry_run = S.meteor_dry_run.load();
         out_cfg.show_crosshair = show_crosshair;
         out_cfg.show_clip = show_clip;
         out_cfg.clip_color = (int)clip_color;
@@ -2433,12 +3255,7 @@ int main() {
         }
         double cap_z = max_zoom_for_roi(next_roi.active);
         if (zoom > cap_z) zoom = cap_z;
-        recent_frames.clear();
-        clip_mask.clear();
-        clip_w = 0;
-        clip_h = 0;
-        tex_is_full_frame = false;
-        S.roi_drop_frames.store(1);
+        S.roi_drop_frames.store(0);
         S.roi_ver.fetch_add(1);
     };
 
@@ -2489,18 +3306,24 @@ int main() {
         if (!tb_gain.active) tb_gain.text = std::to_string(v);
     };
 
+    auto apply_offset = [&](long v) {
+        if (!offset_ok) return;
+        v = clampl(v, dev.offset_caps);
+        S.offset.store(v);
+        if (!tb_offset.active) tb_offset.text = std::to_string(v);
+    };
+
     auto apply_manual_wb = [&](double r, double g, double b) {
-        r = std::clamp(r, 0.25, 4.0);
-        g = std::clamp(g, 0.25, 4.0);
-        b = std::clamp(b, 0.25, 4.0);
+        const long lr = wb_r_ok ? clampl(std::lround(r), dev.wb_r_caps) : 0L;
+        const long lg = wb_g_ok ? clampl(std::lround(g), dev.wb_g_caps) : 0L;
+        const long lb = wb_b_ok ? clampl(std::lround(b), dev.wb_b_caps) : 0L;
         S.auto_wb.store(false);
-        S.wb_r.store(r);
-        S.wb_g.store(g);
-        S.wb_b.store(b);
-        smooth_wb = {r, g, b};
-        sl_wb_r.val = r;
-        sl_wb_g.val = g;
-        sl_wb_b.val = b;
+        S.wb_r.store(lr);
+        S.wb_g.store(lg);
+        S.wb_b.store(lb);
+        sl_wb_r.val = (double)lr;
+        sl_wb_g.val = (double)lg;
+        sl_wb_b.val = (double)lb;
         S.wb_ver.fetch_add(1);
     };
 
@@ -2518,6 +3341,11 @@ int main() {
                 try { apply_gain(std::stol(tb.text)); } catch (...) {}
             }
             tb.text = std::to_string(S.gain.load());
+        } else if (&tb == &tb_offset) {
+            if (offset_ok && !tb.text.empty()) {
+                try { apply_offset(std::stol(tb.text)); } catch (...) {}
+            }
+            tb.text = offset_ok ? std::to_string(S.offset.load()) : "n/a";
         } else if (&tb == &tb_dir) {
             std::lock_guard<std::mutex> lk(S.cfg_m);
             S.out_dir = tb.text;
@@ -2566,6 +3394,7 @@ int main() {
     auto clear_focus = [&]() {
         if (tb_exp.active)    { tb_exp.active = false; commit_textbox(tb_exp); }
         if (tb_gain.active)   { tb_gain.active = false; commit_textbox(tb_gain); }
+        if (tb_offset.active) { tb_offset.active = false; commit_textbox(tb_offset); }
         if (tb_dir.active)    { tb_dir.active = false; commit_textbox(tb_dir); }
         if (tb_prefix.active) { tb_prefix.active = false; commit_textbox(tb_prefix); }
         if (tb_focal.active)  { tb_focal.active = false; commit_textbox(tb_focal); }
@@ -2575,36 +3404,37 @@ int main() {
     };
 
     auto focus_textbox = [&](TextBox& tb) {
+        if (!tb.enabled) return;
         clear_focus();
         tb.active = true;
         SDL_StartTextInput();
     };
 
     auto any_textbox_active = [&]() {
-        return tb_exp.active || tb_gain.active || tb_dir.active || tb_prefix.active ||
-               tb_focal.active || tb_pixel.active || tb_limit.active;
+        return tb_exp.active || tb_gain.active || tb_offset.active || tb_dir.active ||
+               tb_prefix.active || tb_focal.active || tb_pixel.active || tb_limit.active;
     };
 
     auto layout_panel = [&](int win_w, int win_h) {
         int px = win_w - PANEL_W + 12;
-        int y = 26;
+        int y = 24;
 
-        const int sq = 26;
+        const int sq = 24;
         const int sq_gap = 4;
         const int prev_block_w = sq * 3 + sq_gap * 2;
         const int top_gap = 8;
         int avail_ch_w = std::max(80, 296 - prev_block_w - top_gap);
         int ch_w = std::max(72, (avail_ch_w * 5) / 6);
         btn_crosshair = { px, y, ch_w, sq };
-        prev_label_y = 8;
+        prev_label_y = 6;
         int prev_y = y;
         btn_prev_l = { px + 296 - prev_block_w,                    prev_y, sq, sq };
         btn_prev_s = { px + 296 - prev_block_w + sq + sq_gap,        prev_y, sq, sq };
         btn_prev_a = { px + 296 - prev_block_w + (sq + sq_gap) * 2,  prev_y, sq, sq };
         const char* prev_lbl = "Preview type";
-        int prev_lbl_w = (int)std::strlen(prev_lbl) * (FONT10X16_W + 1);
+        int prev_lbl_w = measure_text_width(prev_lbl, 1);
         prev_label_x = std::max(px + 2, btn_prev_a.x + sq - prev_lbl_w);
-        y += 32;
+        y += 30;
 
         const int clip_sq = 24;
         const int clip_gap = 4;
@@ -2612,89 +3442,166 @@ int main() {
         btn_clip_g = { px + 296 - (clip_sq * 3 + clip_gap * 2),                   y, clip_sq, clip_sq };
         btn_clip_r = { px + 296 - (clip_sq * 3 + clip_gap * 2) + clip_sq + clip_gap, y, clip_sq, clip_sq };
         btn_clip_b = { px + 296 - (clip_sq * 3 + clip_gap * 2) + (clip_sq + clip_gap) * 2, y, clip_sq, clip_sq };
-        y += 34;
+        y += 32;
 
-        y += 16;
+        y += 15;
         const int gap = 4;
         const int w3 = (296 - gap * 2) / 3;
-        btn_exp_range[0] = { px,                  y, w3, 21 };
-        btn_exp_range[1] = { px + w3 + gap,       y, w3, 21 };
-        btn_exp_range[2] = { px + (w3 + gap) * 2, y, 296 - (w3 + gap) * 2, 21 };
-        y += 23;
+        btn_exp_range[0] = { px,                  y, w3, 20 };
+        btn_exp_range[1] = { px + w3 + gap,       y, w3, 20 };
+        btn_exp_range[2] = { px + (w3 + gap) * 2, y, 296 - (w3 + gap) * 2, 20 };
+        y += 22;
         const int w2 = (296 - gap) / 2;
-        btn_exp_range[3] = { px,            y, w2, 21 };
-        btn_exp_range[4] = { px + w2 + gap, y, 296 - (w2 + gap), 21 };
-        y += 23;
+        btn_exp_range[3] = { px,            y, w2, 20 };
+        btn_exp_range[4] = { px + w2 + gap, y, 296 - (w2 + gap), 20 };
+        y += 22;
 
         sl_exp.track = { px,       y, 185, 20 };
         tb_exp.rect  = { px + 191, y, 105, 20 };
-        y += 28;
+        y += 26;
 
-        y += 16;
-        sl_gain.track = { px,       y, 185, 20 };
-        tb_gain.rect  = { px + 191, y, 105, 20 };
-        y += 28;
+        y += 15;
+        const int off_box_w = 50;
+        const int off_lbl_w = measure_text_width("offset", 1);
+        const int gain_box_w = 54;
+        tb_offset.rect = { px + 296 - off_box_w, y, off_box_w, 20 };
+        offset_label_x = tb_offset.rect.x - off_lbl_w - 5;
+        offset_label_y = y + 2;
+        tb_gain.rect = { offset_label_x - gain_box_w - 6, y, gain_box_w, 20 };
+        sl_gain.track = { px, y, std::max(60, tb_gain.rect.x - px - 6), 20 };
+        y += 26;
 
-        y += 16;
-        btn_hi = { px,       y, 144, 24 };
-        btn_lo = { px + 152, y, 144, 24 };
-        y += 32;
+        y += 15;
+        btn_hi = { px,       y, 144, 23 };
+        btn_lo = { px + 152, y, 144, 23 };
+        y += 30;
 
         wb_header_y = y;
-        btn_auto_wb  = { px + 132, y - 2, 92, 21 };
-        btn_wb_reset = { px + 228, y - 2, 68, 21 };
-        y += 22;
-        sl_wb_r.track = { px + 22, y, 215, 18 }; y += 21;
-        sl_wb_g.track = { px + 22, y, 215, 18 }; y += 21;
-        sl_wb_b.track = { px + 22, y, 215, 18 }; y += 26;
+        btn_auto_wb  = { px + 132, y - 2, 92, 20 };
+        btn_wb_reset = { px + 228, y - 2, 68, 20 };
+        y += 21;
+        sl_wb_r.track = { px + 22, y, 215, 17 }; y += 19;
+        sl_wb_g.track = { px + 22, y, 215, 17 }; y += 19;
+        sl_wb_b.track = { px + 22, y, 215, 17 }; y += 23;
 
         int box_x = px;
         int box_w = 296;
         int box_top = y;
-        int iy = box_top + 42;
+        int iy = box_top + 38;
 
-        btn_fits = { box_x + 10,  iy, 88, 24 };
-        btn_fz   = { box_x + 104, iy, 88, 24 };
-        btn_ser  = { box_x + 198, iy, 88, 24 };
+        btn_fits = { box_x + 10,  iy, 66, 22 };
+        btn_fz   = { box_x + 80,  iy, 66, 22 };
+        btn_ser  = { box_x + 150, iy, 66, 22 };
+        btn_avi  = { box_x + 220, iy, 66, 22 };
+        iy += 26;
+        btn_avi_raw = { box_x + 10,  iy, 89, 20 };
+        btn_avi_min = { box_x + 103, iy, 89, 20 };
+        btn_avi_max = { box_x + 196, iy, 90, 20 };
+        iy += 40;
+
+        tb_dir.rect = { box_x + 10, iy, box_w - 20, 20 };
+        iy += 27;
+
+        prefix_label_x = box_x + 10;
+        prefix_label_y = iy + 2;
+        int pfx_lbl_w = measure_text_width("Prefix:", 1);
+        int pfx_x = prefix_label_x + pfx_lbl_w + 8;
+        tb_prefix.rect = { pfx_x, iy, std::max(80, (box_x + box_w - 10) - pfx_x), 20 };
+        iy += 42;
+
+        tb_focal.rect = { box_x + 10,  iy, 134, 20 };
+        tb_pixel.rect = { box_x + 152, iy, 134, 20 };
+        iy += 43;
+
+        btn_stop_frames = { box_x + 10,  iy, 72,  22 };
+        btn_stop_sec    = { box_x + 86,  iy, 68,  22 };
+        tb_limit.rect   = { box_x + 160, iy, 126, 22 };
         iy += 28;
 
-        const int q_gap = 4;
-        const int q_w = (276 - q_gap * 3) / 4;
-        btn_q_loss = { box_x + 10,                     iy, q_w, 21 };
-        btn_q_16   = { box_x + 10 + (q_w + q_gap),     iy, q_w, 21 };
-        btn_q_8    = { box_x + 10 + (q_w + q_gap) * 2, iy, q_w, 21 };
-        btn_q_4    = { box_x + 10 + (q_w + q_gap) * 3, iy, 276 - (q_w + q_gap) * 3, 21 };
-        iy += 45;
-
-        tb_dir.rect = { box_x + 10, iy, box_w - 20, 21 };
-        iy += 47;
-
-        tb_prefix.rect = { box_x + 10, iy, box_w - 20, 21 };
-        iy += 47;
-
-        tb_focal.rect = { box_x + 10,        iy, 134, 21 };
-        tb_pixel.rect = { box_x + 152,       iy, 134, 21 };
-        iy += 49;
-
-        btn_stop_frames = { box_x + 10,  iy, 72,  23 };
-        btn_stop_sec    = { box_x + 86,  iy, 68,  23 };
-        tb_limit.rect   = { box_x + 160, iy, 126, 23 };
-        iy += 30;
-
-        btn_start = { box_x + 10,  iy, 134, 28 };
-        btn_stop  = { box_x + 152, iy, 134, 28 };
-        iy += 34;
+        btn_start = { box_x + 10,  iy, 134, 26 };
+        btn_stop  = { box_x + 152, iy, 134, 26 };
+        iy += 32;
 
         rec_box = { box_x, box_top, box_w, iy - box_top };
 
-        const int exit_sz = 48;
-        int exit_y = std::max(rec_box.y + rec_box.h + 72, win_h - exit_sz - 14);
-        btn_exit = { win_w - PANEL_W / 2 - exit_sz / 2, exit_y, exit_sz, exit_sz };
+        int m_top = rec_box.y + rec_box.h + 6;
+        int my = m_top + 26;
+        const int m_gap = 4;
+        const int m_auto_w = 96;
+        const int m_dry_w  = 76;
+        const int m_rst_w  = (box_w - 20) - m_auto_w - m_dry_w - m_gap * 2;
+        btn_meteor_auto  = { box_x + 10,                               my, m_auto_w, 21 };
+        btn_meteor_dry   = { box_x + 10 + m_auto_w + m_gap,            my, m_dry_w,  21 };
+        btn_meteor_reset = { box_x + 10 + m_auto_w + m_dry_w + m_gap * 2, my, m_rst_w, 21 };
+        my += 26;
 
-        const int help_h = 26;
-        int info_end_y = rec_box.y + rec_box.h + 56;
-        int help_y = std::max(info_end_y, (info_end_y + btn_exit.y - help_h) / 2);
-        btn_help = { px, help_y, 296, help_h };
+        sl_m_preroll.track  = { box_x + 76, my, 172, 16 }; my += 19;
+        sl_m_postroll.track = { box_x + 76, my, 172, 16 }; my += 19;
+        sl_m_sigma.track    = { box_x + 76, my, 172, 16 }; my += 19;
+        sl_m_cells.track    = { box_x + 76, my, 172, 16 }; my += 22;
+        my += 34;
+
+        meteor_box = { box_x, m_top, box_w, my - m_top };
+
+        int info_end_y = meteor_box.y + meteor_box.h + 56;
+        const int bottom_h = 36;
+        const int help_w = 112;
+        int bottom_y = std::max(info_end_y + 8, win_h - bottom_h - 12);
+        btn_help = { px, bottom_y, help_w, bottom_h };
+        btn_exit = { px + box_w - bottom_h, bottom_y, bottom_h, bottom_h };
+    };
+
+    auto rebuild_panel_cache = [&](int win_w, int win_h) {
+        if (panel_cache_tex && panel_cache_h == win_h) return;
+        if (panel_cache_tex) SDL_DestroyTexture(panel_cache_tex);
+        panel_cache_tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA8888,
+                                            SDL_TEXTUREACCESS_TARGET, PANEL_W, win_h);
+        panel_cache_h = win_h;
+        if (!panel_cache_tex) return;
+
+        SDL_Texture* prev_t = SDL_GetRenderTarget(ren);
+        SDL_SetRenderTarget(ren, panel_cache_tex);
+        SDL_SetRenderDrawColor(ren, 22, 26, 32, 255);
+        SDL_RenderClear(ren);
+        SDL_SetRenderDrawColor(ren, 48, 55, 66, 255);
+        SDL_RenderDrawLine(ren, 0, 0, 0, win_h);
+
+        const int ox = -(win_w - PANEL_W);
+        auto shift_rect = [&](SDL_Rect r) { r.x += ox; return r; };
+
+        draw_text(ren, prev_label_x + ox, prev_label_y, "Preview type", {190, 205, 220, 255});
+        draw_text(ren, 12, btn_exp_range[0].y - 17, "Exposure (range):");
+        draw_text(ren, 12, sl_gain.track.y - 17, "Gain:");
+        draw_text(ren, offset_label_x + ox, offset_label_y, "offset",
+                  offset_ok ? SDL_Color{205, 215, 225, 255} : SDL_Color{105, 114, 126, 255});
+        draw_text(ren, 12, btn_hi.y - 17, "RAW Bit Depth:");
+        draw_text(ren, 12, wb_header_y, "White Bal:", dev.is_color ? SDL_Color{215, 225, 235, 255} : SDL_Color{105, 114, 126, 255});
+
+        SDL_Rect rb = shift_rect(rec_box);
+        SDL_SetRenderDrawColor(ren, 27, 32, 40, 255);
+        SDL_RenderFillRect(ren, &rb);
+        SDL_SetRenderDrawColor(ren, 74, 88, 108, 255);
+        SDL_RenderDrawRect(ren, &rb);
+        draw_text(ren, rb.x + 10, rb.y + 6, "Recording", {185, 210, 235, 255});
+        draw_text(ren, btn_fits.x + ox, btn_fits.y - 17, "Format:");
+        draw_text(ren, tb_dir.rect.x + ox, tb_dir.rect.y - 18, "Save Dir:");
+        draw_text(ren, prefix_label_x + ox, prefix_label_y, "Prefix:");
+        draw_text(ren, tb_focal.rect.x + ox, tb_focal.rect.y - 18, "Focal (mm):");
+        draw_text(ren, tb_pixel.rect.x + ox, tb_pixel.rect.y - 18, "Pixel (um):");
+        draw_text(ren, btn_stop_frames.x + ox, btn_stop_frames.y - 18, "Stop By:");
+
+        SDL_Rect mb = shift_rect(meteor_box);
+        SDL_SetRenderDrawColor(ren, 26, 33, 42, 255);
+        SDL_RenderFillRect(ren, &mb);
+        SDL_SetRenderDrawColor(ren, 74, 98, 118, 255);
+        SDL_RenderDrawRect(ren, &mb);
+        draw_text(ren, mb.x + 10, mb.y + 6, "Meteors", {195, 220, 240, 255});
+        draw_text(ren, mb.x + 10, sl_m_preroll.track.y, "Pre", {195, 205, 215, 255});
+        draw_text(ren, mb.x + 10, sl_m_postroll.track.y, "Post", {195, 205, 215, 255});
+        draw_text(ren, mb.x + 10, sl_m_sigma.track.y, "Sig", {195, 205, 215, 255});
+        draw_text(ren, mb.x + 10, sl_m_cells.track.y, "Cell", {195, 205, 215, 255});
+
+        SDL_SetRenderTarget(ren, prev_t);
     };
 
     auto screen_to_sensor_coord = [&](int mx, int my, int view_w, int view_h, int& sx, int& sy) {
@@ -2724,11 +3631,12 @@ int main() {
 
     bool run = true;
     while (run) {
-        int win_w = 1280 + PANEL_W, win_h = 860;
+        int win_w = 1280 + PANEL_W, win_h = 920;
         SDL_GetWindowSize(win, &win_w, &win_h);
         int view_w = std::max(200, win_w - PANEL_W);
         int view_h = std::max(200, win_h);
         layout_panel(win_w, win_h);
+        rebuild_panel_cache(win_w, win_h);
 
         if (shifting_roi && (SDL_GetModState() & KMOD_CTRL) == 0) {
             commit_roi_shift();
@@ -2745,6 +3653,7 @@ int main() {
             if (e.type == SDL_TEXTINPUT && any_textbox_active()) {
                 TextBox* act = tb_exp.active    ? &tb_exp
                              : tb_gain.active   ? &tb_gain
+                             : tb_offset.active ? &tb_offset
                              : tb_dir.active    ? &tb_dir
                              : tb_prefix.active ? &tb_prefix
                              : tb_focal.active  ? &tb_focal
@@ -2754,6 +3663,8 @@ int main() {
                     unsigned char ch = (unsigned char)*p;
                     if (act == &tb_exp || act == &tb_gain) {
                         if (std::isdigit(ch)) act->text.push_back((char)ch);
+                    } else if (act == &tb_offset) {
+                        if (std::isdigit(ch) || (ch == '-' && act->text.empty())) act->text.push_back((char)ch);
                     } else if (act == &tb_prefix) {
                         if (std::isalnum(ch) || ch == '_' || ch == '-') act->text.push_back((char)ch);
                     } else if (act == &tb_focal || act == &tb_pixel) {
@@ -2811,6 +3722,7 @@ int main() {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     if (point_in(mx, my, tb_exp.rect))    { focus_textbox(tb_exp); continue; }
                     if (point_in(mx, my, tb_gain.rect))   { focus_textbox(tb_gain); continue; }
+                    if (point_in(mx, my, tb_offset.rect)) { focus_textbox(tb_offset); continue; }
                     if (point_in(mx, my, tb_dir.rect))    { focus_textbox(tb_dir); continue; }
                     if (point_in(mx, my, tb_prefix.rect)) { focus_textbox(tb_prefix); continue; }
                     if (point_in(mx, my, tb_focal.rect))  { focus_textbox(tb_focal); continue; }
@@ -2882,8 +3794,6 @@ int main() {
                     }
                     if (handled_range) continue;
 
-                    bool is_fz = (S.rec_format.load() == REC_FIT_FZ);
-
                     if (point_in(mx, my, sl_exp.track)) {
                         sl_exp.dragging = true;
                         sl_exp.set_from_mouse_x(mx);
@@ -2892,21 +3802,20 @@ int main() {
                         sl_gain.dragging = true;
                         sl_gain.set_from_mouse_x(mx);
                         apply_gain((long)std::llround(sl_gain.val));
-                    } else if (dev.is_color && point_in(mx, my, btn_auto_wb)) {
-                        bool next_awb = !S.auto_wb.load();
-                        S.auto_wb.store(next_awb);
-                        S.wb_ver.fetch_add(1);
-                    } else if (dev.is_color && point_in(mx, my, btn_wb_reset)) {
-                        apply_manual_wb(1.0, 1.0, 1.0);
-                    } else if (dev.is_color && point_in(mx, my, sl_wb_r.track)) {
+                    } else if (auto_wb_enabled && point_in(mx, my, btn_auto_wb)) {
+                        S.auto_wb.store(!S.auto_wb.load());
+                    } else if (any_wb_ch_ok && point_in(mx, my, btn_wb_reset)) {
+                        apply_manual_wb((double)dev.wb_r_caps.def, (double)dev.wb_g_caps.def,
+                                        (double)dev.wb_b_caps.def);
+                    } else if (wb_r_ok && point_in(mx, my, sl_wb_r.track)) {
                         sl_wb_r.dragging = true;
                         sl_wb_r.set_from_mouse_x(mx);
                         apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
-                    } else if (dev.is_color && point_in(mx, my, sl_wb_g.track)) {
+                    } else if (wb_g_ok && point_in(mx, my, sl_wb_g.track)) {
                         sl_wb_g.dragging = true;
                         sl_wb_g.set_from_mouse_x(mx);
                         apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
-                    } else if (dev.is_color && point_in(mx, my, sl_wb_b.track)) {
+                    } else if (wb_b_ok && point_in(mx, my, sl_wb_b.track)) {
                         sl_wb_b.dragging = true;
                         sl_wb_b.set_from_mouse_x(mx);
                         apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
@@ -2920,14 +3829,14 @@ int main() {
                         S.rec_format.store(REC_FIT_FZ);
                     } else if (point_in(mx, my, btn_ser)) {
                         S.rec_format.store(REC_SER);
-                    } else if (is_fz && point_in(mx, my, btn_q_loss)) {
-                        S.fpack_q.store(0);
-                    } else if (is_fz && point_in(mx, my, btn_q_16)) {
-                        S.fpack_q.store(16);
-                    } else if (is_fz && point_in(mx, my, btn_q_8)) {
-                        S.fpack_q.store(8);
-                    } else if (is_fz && point_in(mx, my, btn_q_4)) {
-                        S.fpack_q.store(4);
+                    } else if (point_in(mx, my, btn_avi)) {
+                        S.rec_format.store(REC_AVI);
+                    } else if (S.rec_format.load() == REC_AVI && point_in(mx, my, btn_avi_raw)) {
+                        S.avi_codec.store(AVI_RAW);
+                    } else if (mjpeg_ok && S.rec_format.load() == REC_AVI && point_in(mx, my, btn_avi_min)) {
+                        S.avi_codec.store(AVI_MJPG_MIN);
+                    } else if (mjpeg_ok && S.rec_format.load() == REC_AVI && point_in(mx, my, btn_avi_max)) {
+                        S.avi_codec.store(AVI_MJPG_MAX);
                     } else if (point_in(mx, my, btn_stop_frames)) {
                         S.stop_mode.store(STOP_FRAMES);
                         tb_limit.text = std::to_string(S.target_frames.load());
@@ -2936,7 +3845,7 @@ int main() {
                         char buf_s[32];
                         std::snprintf(buf_s, sizeof(buf_s), "%.1f", S.target_seconds.load());
                         tb_limit.text = buf_s;
-                    } else if (point_in(mx, my, btn_start)) {
+                    } else if (point_in(mx, my, btn_start) && !S.rec_active.load()) {
                         std::string clean_prefix = sanitize_prefix(tb_prefix.text);
                         tb_prefix.text = clean_prefix;
                         {
@@ -2964,6 +3873,33 @@ int main() {
                         S.rec_active.store(true);
                     } else if (point_in(mx, my, btn_stop)) {
                         S.rec_stop_req.store(true);
+                    } else if (point_in(mx, my, btn_meteor_auto)) {
+                        bool next_m = !S.meteor_auto_enabled.load();
+                        S.meteor_auto_enabled.store(next_m);
+                    } else if (point_in(mx, my, btn_meteor_dry)) {
+                        bool next_d = !S.meteor_dry_run.load();
+                        S.meteor_dry_run.store(next_d);
+                        std::lock_guard<std::mutex> lk(S.cfg_m);
+                        S.status_msg = next_d ? "Meteor DryRun (no rec)" : "Meteor auto-rec armed";
+                    } else if (point_in(mx, my, btn_meteor_reset)) {
+                        S.meteor_reset_ver.fetch_add(1);
+                        reset_bg_flash_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
+                    } else if (point_in(mx, my, sl_m_preroll.track)) {
+                        sl_m_preroll.dragging = true;
+                        sl_m_preroll.set_from_mouse_x(mx);
+                        push_meteor_config_from_ui();
+                    } else if (point_in(mx, my, sl_m_postroll.track)) {
+                        sl_m_postroll.dragging = true;
+                        sl_m_postroll.set_from_mouse_x(mx);
+                        push_meteor_config_from_ui();
+                    } else if (point_in(mx, my, sl_m_sigma.track)) {
+                        sl_m_sigma.dragging = true;
+                        sl_m_sigma.set_from_mouse_x(mx);
+                        push_meteor_config_from_ui();
+                    } else if (point_in(mx, my, sl_m_cells.track)) {
+                        sl_m_cells.dragging = true;
+                        sl_m_cells.set_from_mouse_x(mx);
+                        push_meteor_config_from_ui();
                     } else if (mx < view_w) {
                         if (show_help) {
                             show_help = false;
@@ -2989,7 +3925,6 @@ int main() {
                                 roi_anchor_sy = sy;
                                 shift_full_rect = compute_full_rect(view_w, view_h);
                                 shifting_roi = true;
-                                tex_is_full_frame = false;
                                 apply_roi(RoiRect{0, 0, MAX_W, MAX_H, false});
                                 {
                                     std::lock_guard<std::mutex> lk(S.cfg_m);
@@ -3007,6 +3942,8 @@ int main() {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     sl_exp.dragging = false; sl_gain.dragging = false; panning = false;
                     sl_wb_r.dragging = false; sl_wb_g.dragging = false; sl_wb_b.dragging = false;
+                    sl_m_preroll.dragging = false; sl_m_postroll.dragging = false;
+                    sl_m_sigma.dragging = false; sl_m_cells.dragging = false;
                     if (shifting_roi) {
                         commit_roi_shift();
                     }
@@ -3040,11 +3977,20 @@ int main() {
                 } else if (sl_gain.dragging) {
                     sl_gain.set_from_mouse_x(mx);
                     apply_gain((long)std::llround(sl_gain.val));
-                } else if (sl_wb_r.dragging || sl_wb_g.dragging || sl_wb_b.dragging) {
-                    if (sl_wb_r.dragging) sl_wb_r.set_from_mouse_x(mx);
-                    if (sl_wb_g.dragging) sl_wb_g.set_from_mouse_x(mx);
-                    if (sl_wb_b.dragging) sl_wb_b.set_from_mouse_x(mx);
+                } else if ((sl_wb_r.dragging && wb_r_ok) ||
+                           (sl_wb_g.dragging && wb_g_ok) ||
+                           (sl_wb_b.dragging && wb_b_ok)) {
+                    if (sl_wb_r.dragging && wb_r_ok) sl_wb_r.set_from_mouse_x(mx);
+                    if (sl_wb_g.dragging && wb_g_ok) sl_wb_g.set_from_mouse_x(mx);
+                    if (sl_wb_b.dragging && wb_b_ok) sl_wb_b.set_from_mouse_x(mx);
                     apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
+                } else if (sl_m_preroll.dragging || sl_m_postroll.dragging ||
+                           sl_m_sigma.dragging || sl_m_cells.dragging) {
+                    if (sl_m_preroll.dragging)  sl_m_preroll.set_from_mouse_x(mx);
+                    if (sl_m_postroll.dragging) sl_m_postroll.set_from_mouse_x(mx);
+                    if (sl_m_sigma.dragging)    sl_m_sigma.set_from_mouse_x(mx);
+                    if (sl_m_cells.dragging)    sl_m_cells.set_from_mouse_x(mx);
+                    push_meteor_config_from_ui();
                 } else if (shifting_roi) {
                     int dw = std::max(1, shift_full_rect.w);
                     int dh = std::max(1, shift_full_rect.h);
@@ -3068,6 +4014,7 @@ int main() {
                 if (any_textbox_active()) {
                     TextBox* act = tb_exp.active    ? &tb_exp
                                  : tb_gain.active   ? &tb_gain
+                                 : tb_offset.active ? &tb_offset
                                  : tb_dir.active    ? &tb_dir
                                  : tb_prefix.active ? &tb_prefix
                                  : tb_focal.active  ? &tb_focal
@@ -3078,6 +4025,7 @@ int main() {
                         act->active = false; SDL_StopTextInput();
                         if (act == &tb_exp) refresh_exp_textbox(S.exposure_us.load());
                         if (act == &tb_gain) tb_gain.text = std::to_string(S.gain.load());
+                        if (act == &tb_offset) tb_offset.text = offset_ok ? std::to_string(S.offset.load()) : "n/a";
                         if (act == &tb_prefix) {
                             std::lock_guard<std::mutex> lk(S.cfg_m);
                             tb_prefix.text = S.file_prefix;
@@ -3137,33 +4085,35 @@ int main() {
             }
             size_t sz = (size_t)cur_w * cur_h * type_bytes_per_pixel(disp_type);
             if (disp.size() >= sz && tex) {
-                FrameRingSample smp; smp.type = disp_type; smp.W = cur_w; smp.H = cur_h;
-                smp.data.assign(disp.begin(), disp.begin() + (ptrdiff_t)sz);
-                recent_frames.push_back(std::move(smp));
-                while (recent_frames.size() > AVG_FRAMES_N) recent_frames.pop_front();
-
-                WbGains wb_now{S.wb_r.load(), S.wb_g.load(), S.wb_b.load()};
-                if (dev.is_color && S.auto_wb.load()) {
-                    WbGains target_wb{1.0, 1.0, 1.0};
+                // Software Auto WB: measure RAW, correct the camera gains. Paused while
+                // recording or detecting so that a sequence keeps one colour scale.
+                const bool awb_hold = S.rec_active.load() || S.meteor_auto_enabled.load();
+                const auto awb_tp = std::chrono::steady_clock::now();
+                if (auto_wb_enabled && S.auto_wb.load() && !awb_hold &&
+                    S.wb_applied_ver.load() == S.wb_ver.load() &&
+                    last_seq >= S.wb_applied_seq.load() + 4 &&  // skip frames made with old gains
+                    awb_tp - last_awb_tp >= std::chrono::milliseconds(200)) {
+                    last_awb_tp = awb_tp;
+                    WbRatios m;
                     if (disp_type == CAM_FMT_RAW8) {
-                        target_wb = compute_auto_wb_gains<uint8_t>(disp.data(), cur_w, cur_h, rx, ry, bx, by, 255.0);
+                        m = compute_wb_ratios<uint8_t>(disp.data(), cur_w, cur_h, rx, ry, bx, by, 255.0);
                     } else {
-                        int bits = type_bits(disp_type);
-                        double max_adu = (double)((1u << std::clamp(bits, 1, 16)) - 1u);
-                        target_wb = compute_auto_wb_gains<const uint16_t>((const uint16_t*)disp.data(),
-                                                                          cur_w, cur_h, rx, ry, bx, by, max_adu);
+                        const double max_adu = (double)((1u << std::clamp(type_bits(disp_type), 1, 16)) - 1u);
+                        m = compute_wb_ratios<uint16_t>((const uint16_t*)disp.data(),
+                                                        cur_w, cur_h, rx, ry, bx, by, max_adu);
                     }
-                    constexpr double alpha = 0.25;
-                    smooth_wb.r = smooth_wb.r + alpha * (target_wb.r - smooth_wb.r);
-                    smooth_wb.g = smooth_wb.g + alpha * (target_wb.g - smooth_wb.g);
-                    smooth_wb.b = smooth_wb.b + alpha * (target_wb.b - smooth_wb.b);
-                    wb_now = smooth_wb;
-                    S.wb_r.store(wb_now.r);
-                    S.wb_g.store(wb_now.g);
-                    S.wb_b.store(wb_now.b);
-                    if (!sl_wb_r.dragging) sl_wb_r.val = wb_now.r;
-                    if (!sl_wb_g.dragging) sl_wb_g.val = wb_now.g;
-                    if (!sl_wb_b.dragging) sl_wb_b.val = wb_now.b;
+                    if (m.valid) {
+                        const long old_r = S.wb_r.load(), old_b = S.wb_b.load();
+                        const long new_r = next_wb_value(old_r, m.r, dev.wb_r_caps);
+                        const long new_b = next_wb_value(old_b, m.b, dev.wb_b_caps);
+                        if (new_r != old_r || new_b != old_b) {
+                            S.wb_r.store(new_r);
+                            S.wb_b.store(new_b);
+                            sl_wb_r.val = (double)new_r;
+                            sl_wb_b.val = (double)new_b;
+                            S.wb_ver.fetch_add(1);
+                        }
+                    }
                 }
 
                 void* pixels = nullptr; int pitch = 0;
@@ -3171,7 +4121,8 @@ int main() {
                     RawStretchParams sp{};
                     if (preview_mode != PREV_LINEAR) {
                         if (disp_type == CAM_FMT_RAW8) {
-                            RawStretchParams computed = compute_raw_stretch_params<uint8_t>(disp.data(), cur_w, cur_h, 8, preview_mode);
+                            RawStretchParams computed = compute_raw_stretch_params<uint8_t>(
+                                disp.data(), cur_w, cur_h, 8, preview_mode, stretch_sample_buf, stretch_work_buf);
                             if (!disp_roi.active) {
                                 full_stretch_params = computed;
                                 full_stretch_mode = preview_mode;
@@ -3183,13 +4134,14 @@ int main() {
                                 sp = computed;
                             }
                             process_half_frame<uint8_t>(disp.data(), cur_w, cur_h, 8, 0, rx, ry, bx, by,
-                                                      dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
-                                                      clip_mask, clip_w, clip_h);
+                                                      dev.is_color, preview_mode, sp, (uint8_t*)pixels, pitch,
+                                                      show_clip, clip_mask, clip_w, clip_h);
                         } else {
                             int bits = type_bits(disp_type);
                             int shift = std::max(0, bits - 8);
                             const uint16_t* src16 = (const uint16_t*)disp.data();
-                            RawStretchParams computed = compute_raw_stretch_params<uint16_t>(src16, cur_w, cur_h, bits, preview_mode);
+                            RawStretchParams computed = compute_raw_stretch_params<uint16_t>(
+                                src16, cur_w, cur_h, bits, preview_mode, stretch_sample_buf, stretch_work_buf);
                             if (!disp_roi.active) {
                                 full_stretch_params = computed;
                                 full_stretch_mode = preview_mode;
@@ -3201,24 +4153,30 @@ int main() {
                                 sp = computed;
                             }
                             process_half_frame<uint16_t>(src16, cur_w, cur_h, bits, shift, rx, ry, bx, by,
-                                                       dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
-                                                       clip_mask, clip_w, clip_h);
+                                                       dev.is_color, preview_mode, sp, (uint8_t*)pixels, pitch,
+                                                       show_clip, clip_mask, clip_w, clip_h);
                         }
                     } else {
                         if (disp_type == CAM_FMT_RAW8) {
                             process_half_frame<uint8_t>(disp.data(), cur_w, cur_h, 8, 0, rx, ry, bx, by,
-                                                      dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
-                                                      clip_mask, clip_w, clip_h);
+                                                      dev.is_color, preview_mode, sp, (uint8_t*)pixels, pitch,
+                                                      show_clip, clip_mask, clip_w, clip_h);
                         } else {
                             int bits = type_bits(disp_type);
                             int shift = std::max(0, bits - 8);
                             const uint16_t* src16 = (const uint16_t*)disp.data();
                             process_half_frame<uint16_t>(src16, cur_w, cur_h, bits, shift, rx, ry, bx, by,
-                                                       dev.is_color, preview_mode, sp, wb_now, (uint8_t*)pixels, pitch,
-                                                       clip_mask, clip_w, clip_h);
+                                                       dev.is_color, preview_mode, sp, (uint8_t*)pixels, pitch,
+                                                       show_clip, clip_mask, clip_w, clip_h);
                         }
                     }
                     SDL_UnlockTexture(tex);
+                    {
+                        std::lock_guard<std::mutex> lk(S.tone_m);
+                        S.tone_params = sp;
+                        if (preview_mode == PREV_LINEAR) S.tone_params.valid = false;
+                        S.tone_type = disp_type;
+                    }
                     const int expected_full_w = std::max(1, MAX_W / 2);
                     const int expected_full_h = std::max(1, MAX_H / 2);
                     tex_is_full_frame = (!disp_roi.active &&
@@ -3246,20 +4204,33 @@ int main() {
         SDL_Rect clip{0, 0, view_w, view_h};
         SDL_RenderSetClipRect(ren, &clip);
 
+        // Image with its clip overlay.
+        auto draw_live = [&](const SDL_Rect& r) {
+            if (!tex) return;
+            SDL_RenderCopy(ren, tex, nullptr, &r);
+            if (show_clip) draw_clip_overlay(ren, clip_mask, clip_w, clip_h, r, clip, clip_color);
+        };
+        auto draw_cached_full = [&]() {
+            if (!bg_tex) return;
+            SDL_RenderCopy(ren, bg_tex, nullptr, &full_rect);
+            if (show_clip) draw_clip_overlay(ren, bg_clip, bg_clip_w, bg_clip_h, full_rect, clip, clip_color);
+        };
+        // The part of a full-frame texture that corresponds to an ROI.
+        auto draw_crop = [&](SDL_Texture* t, const std::vector<uint8_t>& mask, int mw, int mh,
+                             const RoiRect& roi, const SDL_Rect& dst) {
+            const SDL_Rect src{roi.x / 2, roi.y / 2, roi.w / 2, roi.h / 2};
+            SDL_RenderCopy(ren, t, &src, &dst);
+            if (show_clip) draw_clip_overlay(ren, mask, mw, mh, dst, clip, clip_color, &src);
+        };
+
         SDL_Rect dst_rect = full_rect;
         if (shifting_roi) {
-            if (tex && tex_is_full_frame) {
-                SDL_RenderCopy(ren, tex, nullptr, &full_rect);
-                if (show_clip) {
-                    draw_clip_overlay(ren, clip_mask, clip_w, clip_h, full_rect, clip, clip_color);
-                }
-            } else if (tex) {
-                SDL_Rect old_roi_scr = roi_subrect_in_full(roi_drag_start, full_rect);
-                if (old_roi_scr.w > 0 && old_roi_scr.h > 0) {
-                    SDL_SetTextureColorMod(tex, 110, 120, 135);
-                    SDL_RenderCopy(ren, tex, nullptr, &old_roi_scr);
-                    SDL_SetTextureColorMod(tex, 255, 255, 255);
-                }
+            if (tex_is_full_frame) {
+                draw_live(full_rect);      // live full frame
+            } else if (bg_tex) {
+                draw_cached_full();        // until the first live full frame arrives
+            } else {
+                draw_live(roi_subrect_in_full(roi_drag_start, full_rect));
             }
             SDL_Rect roi_scr = roi_subrect_in_full(roi_drag_pending, full_rect);
             draw_full_sensor_hatch_overlay(ren, full_rect, roi_scr, MAX_W, MAX_H, clip);
@@ -3275,15 +4246,14 @@ int main() {
             bool roi_matched = (disp_roi.active &&
                                 disp_roi.w == active_roi_snap.w &&
                                 disp_roi.h == active_roi_snap.h);
-            if (tex) {
-                if (roi_matched) {
-                    SDL_RenderCopy(ren, tex, nullptr, &roi_scr);
-                } else if (tex_is_full_frame) {
-                    SDL_RenderCopy(ren, tex, nullptr, &full_rect);
-                }
-            }
-            if (show_clip && roi_matched) {
-                draw_clip_overlay(ren, clip_mask, clip_w, clip_h, roi_scr, clip, clip_color);
+            if (roi_matched) {
+                draw_live(roi_scr);
+            } else if (tex && tex_is_full_frame) {
+                draw_crop(tex, clip_mask, clip_w, clip_h, active_roi_snap, roi_scr);
+            } else if (bg_tex) {
+                draw_crop(bg_tex, bg_clip, bg_clip_w, bg_clip_h, active_roi_snap, roi_scr);
+            } else if (disp_roi.active) {
+                draw_live(roi_subrect_in_full(disp_roi, full_rect));
             }
             draw_full_sensor_hatch_overlay(ren, full_rect, roi_scr, MAX_W, MAX_H, clip);
             draw_frame_border_and_dims(ren, roi_scr, active_roi_snap.w, active_roi_snap.h, clip);
@@ -3293,8 +4263,12 @@ int main() {
             }
             dst_rect = roi_scr;
         } else {
-            if (tex) SDL_RenderCopy(ren, tex, nullptr, &full_rect);
-            if (show_clip) draw_clip_overlay(ren, clip_mask, clip_w, clip_h, full_rect, clip, clip_color);
+            if (disp_roi.active) {  // live full frame not here yet
+                draw_cached_full();
+                draw_live(roi_subrect_in_full(disp_roi, full_rect));
+            } else {
+                draw_live(full_rect);
+            }
             draw_frame_border_and_dims(ren, full_rect, MAX_W, MAX_H, clip);
             if (show_crosshair) draw_center_crosshair(ren, full_rect, clip);
             dst_rect = full_rect;
@@ -3321,16 +4295,17 @@ int main() {
             draw_help_overlay(ren, clip, cfg_path.filename().string());
         }
 
-        SDL_Rect panel_rect{view_w, 0, PANEL_W, win_h};
-        SDL_SetRenderDrawColor(ren, 22, 26, 32, 255);
-        SDL_RenderFillRect(ren, &panel_rect);
-        SDL_SetRenderDrawColor(ren, 48, 55, 66, 255);
-        SDL_RenderDrawLine(ren, view_w, 0, view_w, win_h);
+        SDL_Rect panel_dst{view_w, 0, PANEL_W, win_h};
+        if (panel_cache_tex) {
+            SDL_RenderCopy(ren, panel_cache_tex, nullptr, &panel_dst);
+        } else {
+            SDL_SetRenderDrawColor(ren, 22, 26, 32, 255);
+            SDL_RenderFillRect(ren, &panel_dst);
+        }
 
         int px = view_w + 12;
 
         draw_button(ren, btn_crosshair, "Crosshair", show_crosshair, {175, 135, 20, 255});
-        draw_text(ren, prev_label_x, prev_label_y, "Preview type", {190, 205, 220, 255});
         draw_button(ren, btn_prev_l, "L", preview_mode == PREV_LINEAR,   {65, 115, 185, 255});
         draw_button(ren, btn_prev_s, "S", preview_mode == PREV_STRETCH,  {135, 95, 195, 255});
         draw_button(ren, btn_prev_a, "A", preview_mode == PREV_AUTO_STF, {55, 145, 110, 255});
@@ -3342,61 +4317,62 @@ int main() {
 
         char exp_hdr[48];
         std::snprintf(exp_hdr, sizeof(exp_hdr), "Exposure (%s):", EXP_RANGES[(int)cur_exp_range].unit_suffix);
+        SDL_Rect exp_hdr_rect{px, btn_exp_range[0].y - 17, 160, FONT10X16_H};
+        SDL_SetRenderDrawColor(ren, 22, 26, 32, 255);
+        SDL_RenderFillRect(ren, &exp_hdr_rect);
         draw_text(ren, px, btn_exp_range[0].y - 17, exp_hdr);
         for (int i = 0; i < EXP_RANGE_COUNT; ++i) {
             draw_button(ren, btn_exp_range[i], EXP_RANGES[i].btn_label, (int)cur_exp_range == i, {50, 130, 220, 255});
         }
         sl_exp.draw(ren); tb_exp.draw(ren);
 
-        draw_text(ren, px, sl_gain.track.y - 17, "Gain:");
-        sl_gain.draw(ren); tb_gain.draw(ren);
+        sl_gain.draw(ren); tb_gain.draw(ren); tb_offset.draw(ren);
 
-        draw_text(ren, px, btn_hi.y - 17, "RAW Bit Depth:");
         int wt_now = S.want_type.load();
         draw_button(ren, btn_hi, hi_label, wt_now == dev.high_raw_type);
         draw_button(ren, btn_lo, lo_label, wt_now == dev.low_raw_type);
 
         bool awb_now = S.auto_wb.load();
-        draw_text(ren, px, wb_header_y, "White Bal:", dev.is_color ? SDL_Color{215, 225, 235, 255} : SDL_Color{105, 114, 126, 255});
-        draw_button(ren, btn_auto_wb, "Auto WB", awb_now, {55, 145, 110, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, dev.is_color);
-        draw_button(ren, btn_wb_reset, "1.0", false, {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, dev.is_color);
+        const bool awb_paused = awb_now && (S.rec_active.load() || S.meteor_auto_enabled.load());
+        draw_button(ren, btn_auto_wb, awb_paused ? "AWB hold" : "Auto WB", awb_now, {55, 145, 110, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, auto_wb_enabled);
+        draw_button(ren, btn_wb_reset, "Def", false, {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, any_wb_ch_ok);
 
         char wb_lbl[32];
-        draw_text(ren, px, sl_wb_r.track.y + 1, "R", {235, 95, 95, 255});
-        sl_wb_r.draw(ren, dev.is_color ? SDL_Color{195, 65, 65, 255} : SDL_Color{60, 66, 74, 255});
-        std::snprintf(wb_lbl, sizeof(wb_lbl), "%.2f", sl_wb_r.val);
-        draw_text(ren, sl_wb_r.track.x + sl_wb_r.track.w + 6, sl_wb_r.track.y + 1, wb_lbl, {220, 225, 230, 255});
+        draw_text(ren, px, sl_wb_r.track.y + 1, "R", wb_r_ok ? SDL_Color{235, 95, 95, 255} : SDL_Color{105, 114, 126, 255});
+        sl_wb_r.draw(ren, wb_r_ok ? SDL_Color{195, 65, 65, 255} : SDL_Color{60, 66, 74, 255}, wb_r_ok);
+        std::snprintf(wb_lbl, sizeof(wb_lbl), wb_r_ok ? "%.0f" : "n/a", sl_wb_r.val);
+        draw_text(ren, sl_wb_r.track.x + sl_wb_r.track.w + 6, sl_wb_r.track.y + 1, wb_lbl,
+                  wb_r_ok ? SDL_Color{220, 225, 230, 255} : SDL_Color{105, 114, 126, 255});
 
-        draw_text(ren, px, sl_wb_g.track.y + 1, "G", {95, 225, 115, 255});
-        sl_wb_g.draw(ren, dev.is_color ? SDL_Color{65, 175, 85, 255} : SDL_Color{60, 66, 74, 255});
-        std::snprintf(wb_lbl, sizeof(wb_lbl), "%.2f", sl_wb_g.val);
-        draw_text(ren, sl_wb_g.track.x + sl_wb_g.track.w + 6, sl_wb_g.track.y + 1, wb_lbl, {220, 225, 230, 255});
+        draw_text(ren, px, sl_wb_g.track.y + 1, "G", wb_g_ok ? SDL_Color{95, 225, 115, 255} : SDL_Color{105, 114, 126, 255});
+        sl_wb_g.draw(ren, wb_g_ok ? SDL_Color{65, 175, 85, 255} : SDL_Color{60, 66, 74, 255}, wb_g_ok);
+        std::snprintf(wb_lbl, sizeof(wb_lbl), wb_g_ok ? "%.0f" : "n/a", sl_wb_g.val);
+        draw_text(ren, sl_wb_g.track.x + sl_wb_g.track.w + 6, sl_wb_g.track.y + 1, wb_lbl,
+                  wb_g_ok ? SDL_Color{220, 225, 230, 255} : SDL_Color{105, 114, 126, 255});
 
-        draw_text(ren, px, sl_wb_b.track.y + 1, "B", {95, 155, 245, 255});
-        sl_wb_b.draw(ren, dev.is_color ? SDL_Color{65, 125, 215, 255} : SDL_Color{60, 66, 74, 255});
-        std::snprintf(wb_lbl, sizeof(wb_lbl), "%.2f", sl_wb_b.val);
-        draw_text(ren, sl_wb_b.track.x + sl_wb_b.track.w + 6, sl_wb_b.track.y + 1, wb_lbl, {220, 225, 230, 255});
+        draw_text(ren, px, sl_wb_b.track.y + 1, "B", wb_b_ok ? SDL_Color{95, 155, 245, 255} : SDL_Color{105, 114, 126, 255});
+        sl_wb_b.draw(ren, wb_b_ok ? SDL_Color{65, 125, 215, 255} : SDL_Color{60, 66, 74, 255}, wb_b_ok);
+        std::snprintf(wb_lbl, sizeof(wb_lbl), wb_b_ok ? "%.0f" : "n/a", sl_wb_b.val);
+        draw_text(ren, sl_wb_b.track.x + sl_wb_b.track.w + 6, sl_wb_b.track.y + 1, wb_lbl,
+                  wb_b_ok ? SDL_Color{220, 225, 230, 255} : SDL_Color{105, 114, 126, 255});
 
-        SDL_SetRenderDrawColor(ren, 27, 32, 40, 255);
-        SDL_RenderFillRect(ren, &rec_box);
-        SDL_SetRenderDrawColor(ren, 74, 88, 108, 255);
-        SDL_RenderDrawRect(ren, &rec_box);
-        draw_text(ren, rec_box.x + 10, rec_box.y + 6, "Recording", {185, 210, 235, 255});
-
-        draw_text(ren, btn_fits.x, btn_fits.y - 18, "Format:");
         int fmt_now = S.rec_format.load();
-        bool is_fz_now = (fmt_now == REC_FIT_FZ);
         draw_button(ren, btn_fits, "FITS",   fmt_now == REC_FITS);
         draw_button(ren, btn_fz,   "FIT.FZ", fmt_now == REC_FIT_FZ);
         draw_button(ren, btn_ser,  "SER",    fmt_now == REC_SER);
 
-        int fq_now = S.fpack_q.load();
-        draw_button(ren, btn_q_loss, "Loss", fq_now == 0,  {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, is_fz_now);
-        draw_button(ren, btn_q_16,   "q16",  fq_now == 16, {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, is_fz_now);
-        draw_button(ren, btn_q_8,    "q8",   fq_now == 8,  {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, is_fz_now);
-        draw_button(ren, btn_q_4,    "q4",   fq_now == 4,  {45, 95, 155, 255}, {36, 42, 50, 255}, {85, 95, 110, 255}, is_fz_now);
+        draw_button(ren, btn_avi,  "AVI",    fmt_now == REC_AVI);
 
-        draw_text(ren, tb_dir.rect.x, tb_dir.rect.y - 19, "Save Dir:");
+        const int codec_now = S.avi_codec.load();
+        const bool is_avi_now = (fmt_now == REC_AVI);
+        auto codec_button = [&](const SDL_Rect& r, const char* label, int codec, bool enabled) {
+            draw_button(ren, r, label, codec_now == codec, {45, 95, 155, 255},
+                        {36, 42, 50, 255}, {85, 95, 110, 255}, enabled);
+        };
+        codec_button(btn_avi_raw, "Loss",     AVI_RAW,      is_avi_now);
+        codec_button(btn_avi_min, "MJPG min", AVI_MJPG_MIN, is_avi_now && mjpeg_ok);
+        codec_button(btn_avi_max, "MJPG max", AVI_MJPG_MAX, is_avi_now && mjpeg_ok);
+
         double free_gb = S.free_space_gb.load();
         char free_lbl[32];
         SDL_Color free_col{165, 205, 235, 255};
@@ -3407,18 +4383,12 @@ int main() {
         } else {
             std::snprintf(free_lbl, sizeof(free_lbl), "n/a");
         }
-        int free_x = tb_dir.rect.x + tb_dir.rect.w - (int)std::strlen(free_lbl) * (FONT10X16_W + 1);
-        draw_text(ren, free_x, tb_dir.rect.y - 19, free_lbl, free_col);
+        int free_x = tb_dir.rect.x + tb_dir.rect.w - measure_text_width(free_lbl, 1);
+        draw_text(ren, free_x, tb_dir.rect.y - 18, free_lbl, free_col);
         tb_dir.draw(ren);
-
-        draw_text(ren, tb_prefix.rect.x, tb_prefix.rect.y - 19, "Prefix:");
         tb_prefix.draw(ren);
-
-        draw_text(ren, tb_focal.rect.x, tb_focal.rect.y - 19, "Focal (mm):");
-        draw_text(ren, tb_pixel.rect.x, tb_pixel.rect.y - 19, "Pixel (um):");
         tb_focal.draw(ren); tb_pixel.draw(ren);
 
-        draw_text(ren, btn_stop_frames.x, btn_stop_frames.y - 19, "Stop By:");
         int sm_now = S.stop_mode.load();
         draw_button(ren, btn_stop_frames, "Frames", sm_now == STOP_FRAMES);
         draw_button(ren, btn_stop_sec,    "Sec",    sm_now == STOP_SECONDS);
@@ -3428,89 +4398,171 @@ int main() {
         draw_button(ren, btn_start, "Start Rec", rec_on, {35, 135, 70, 255});
         draw_button(ren, btn_stop,  "Stop Rec",  false,  {155, 45, 45, 255});
 
-        int info_y = rec_box.y + rec_box.h + 12;
-        long dropped = S.rec_dropped.load();
-        char rec_line[96];
-        std::snprintf(rec_line, sizeof(rec_line), "%s S:%ld D:%ld Q:%zu/%zu",
-                      rec_on ? "REC" : "IDLE", S.rec_saved.load(), dropped,
-                      S.writer_queue_len.load(), S.writer_queue_cap.load());
-        draw_text(ren, px, info_y, rec_line,
-                  dropped > 0 ? SDL_Color{245, 110, 110, 255}
-                              : (rec_on ? SDL_Color{90, 240, 130, 255} : SDL_Color{195, 205, 215, 255}));
+        bool m_auto = S.meteor_auto_enabled.load();
+        bool m_dry  = S.meteor_dry_run.load();
+        bool m_det  = S.meteor_active_detect.load();
+        bool m_rec  = S.meteor_auto_rec_active.load();
+        bool reset_flash = (std::chrono::steady_clock::now() < reset_bg_flash_until);
+        SDL_SetRenderDrawColor(ren, m_det ? 235 : (m_dry ? 150 : 74),
+                               m_det ? 175 : (m_dry ? 110 : 98),
+                               m_det ? 45  : (m_dry ? 195 : 118), 255);
+        SDL_RenderDrawRect(ren, &meteor_box);
 
-        info_y += 19;
-        char time_line[96];
-        std::snprintf(time_line, sizeof(time_line), "El:%.1fs Skip:%ld Z:%.2fx",
-                      S.rec_elapsed_s.load(), S.rec_est_dropped.load(), zoom);
-        draw_text(ren, px, info_y, time_line);
+        draw_button(ren, btn_meteor_auto,  "Auto Det", m_auto,      {45, 135, 165, 255});
+        draw_button(ren, btn_meteor_dry,   "DryRun",   m_dry,       {125, 85, 165, 255});
+        draw_button(ren, btn_meteor_reset, "Reset BG", reset_flash, {225, 165, 55, 255});
 
-        info_y += 22;
-        std::string st;
-        { std::lock_guard<std::mutex> lk(S.cfg_m); st = S.status_msg; }
-        draw_text(ren, px, info_y, st.substr(0, 28).c_str(), {170, 195, 220, 255});
+        char m_val[32];
+        sl_m_preroll.draw(ren, {75, 155, 195, 255});
+        std::snprintf(m_val, sizeof(m_val), "%d", (int)std::llround(sl_m_preroll.val));
+        draw_text(ren, sl_m_preroll.track.x + sl_m_preroll.track.w + 6, sl_m_preroll.track.y, m_val);
 
-        draw_button(ren, btn_help, "Help", show_help, {55, 105, 155, 255});
+        sl_m_postroll.draw(ren, {75, 155, 195, 255});
+        std::snprintf(m_val, sizeof(m_val), "%.1fs", sl_m_postroll.val);
+        draw_text(ren, sl_m_postroll.track.x + sl_m_postroll.track.w + 6, sl_m_postroll.track.y, m_val);
 
-        int cur_mx = 0, cur_my = 0;
-        SDL_GetMouseState(&cur_mx, &cur_my);
-        draw_exit_button(ren, btn_exit, point_in(cur_mx, cur_my, btn_exit));
+        sl_m_sigma.draw(ren, {75, 155, 195, 255});
+        std::snprintf(m_val, sizeof(m_val), "%.1f", sl_m_sigma.val);
+        draw_text(ren, sl_m_sigma.track.x + sl_m_sigma.track.w + 6, sl_m_sigma.track.y, m_val);
+
+        sl_m_cells.draw(ren, {75, 155, 195, 255});
+        std::snprintf(m_val, sizeof(m_val), "%d", (int)std::llround(sl_m_cells.val));
+        draw_text(ren, sl_m_cells.track.x + sl_m_cells.track.w + 6, sl_m_cells.track.y, m_val);
+
+        int my_txt = sl_m_cells.track.y + 21;
+        const char* m_state = !m_auto ? "OFF" : (m_det ? "DET" : (m_dry ? "DRY" : (m_rec ? "POST" : "IDLE")));
+        char m_line1[96];
+        std::snprintf(m_line1, sizeof(m_line1), "M:%s(%.1fs) c:%d s:%.1f",
+                      m_state, S.meteor_post_roll_left_s.load(),
+                      S.meteor_active_cells.load(), S.meteor_last_score.load());
+        draw_text(ren, meteor_box.x + 10, my_txt, m_line1,
+                  m_det ? SDL_Color{250, 200, 70, 255}
+                        : (m_dry ? SDL_Color{205, 165, 245, 255} : SDL_Color{185, 210, 225, 255}));
+
+        my_txt += 17;
+        char m_line2[96];
+        std::snprintf(m_line2, sizeof(m_line2), "ev:%llu wd:%llu%s",
+                      (unsigned long long)S.meteor_events.load(),
+                      (unsigned long long)S.meteor_worker_dropped.load(),
+                      S.meteor_fpack_fallback_fits.load() ? " FITS!" : "");
+        draw_text(ren, meteor_box.x + 10, my_txt, m_line2, {160, 185, 205, 255});
+
+        int iy = meteor_box.y + meteor_box.h + 6;
+        char st[128];
+        std::snprintf(st, sizeof(st), "S:%ld D:%ld Q:%zu/%zu El:%.1fs",
+                      S.rec_saved.load(), S.rec_dropped.load(),
+                      S.writer_queue_len.load(), S.writer_queue_cap.load(),
+                      S.rec_elapsed_s.load());
+        draw_text(ren, px, iy, st, rec_on ? SDL_Color{120, 240, 150, 255} : SDL_Color{210, 220, 230, 255});
+        iy += 19;
+
+        std::string smsg;
+        { std::lock_guard<std::mutex> lk(S.cfg_m); smsg = S.status_msg; }
+        draw_text(ren, px, iy, smsg.substr(0, 27).c_str(), {170, 200, 230, 255});
+        iy += 19;
+
+        long est_d = S.rec_est_dropped.load();
+        if (est_d > 0) {
+            char dmsg[64];
+            std::snprintf(dmsg, sizeof(dmsg), "Skip:%ld", est_d);
+            draw_text(ren, px, iy, dmsg, {245, 195, 70, 255});
+        }
+
+        draw_button(ren, btn_help, "Help", show_help, {55, 110, 175, 255},
+                    {36, 42, 50, 255}, {85, 95, 110, 255}, true, help_label_tex);
+
+        int exit_mx = 0, exit_my = 0;
+        SDL_GetMouseState(&exit_mx, &exit_my);
+        draw_exit_button(ren, btn_exit, point_in(exit_mx, exit_my, btn_exit));
 
         SDL_RenderPresent(ren);
 
+        // Window title: statistics every 0.5 s, mouse pixel on every change.
         auto now = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(now - t_title).count();
-        if (dt >= 1.0) {
-            uint64_t cap_now = S.captured.load();
-            uint32_t mean = 0, mx = 0;
-            if (have_frame) sample_stats(disp, disp_type, (size_t)cur_w * cur_h, mean, mx);
-
-            int m_x = 0, m_y = 0;
-            SDL_GetMouseState(&m_x, &m_y);
-            char px_info[64];
-            if (m_x >= dst_rect.x && m_x < dst_rect.x + dst_rect.w &&
-                m_y >= dst_rect.y && m_y < dst_rect.y + dst_rect.h &&
-                dst_rect.w > 0 && dst_rect.h > 0 && !recent_frames.empty()) {
-                double fx = ((double)(m_x - dst_rect.x) / (double)dst_rect.w) * (double)cur_w;
-                double fy = ((double)(m_y - dst_rect.y) / (double)dst_rect.h) * (double)cur_h;
-                int sx = std::max(0, std::min(cur_w - 1, (int)std::floor(fx)));
-                int sy = std::max(0, std::min(cur_h - 1, (int)std::floor(fy)));
-
-                uint64_t sum_v = 0; size_t cnt_v = 0;
-                for (const auto& rf : recent_frames) {
-                    if (rf.type == disp_type && rf.W == cur_w && rf.H == cur_h) {
-                        sum_v += read_pixel_raw(rf, sx, sy); ++cnt_v;
-                    }
+        const double dt = std::chrono::duration<double>(now - t_title).count();
+        const double exp_s = std::max(1.0, (double)S.exposure_us.load()) / 1e6;
+        if (dt >= 0.5) {
+            const uint64_t cap_now = S.captured.load();
+            // With long exposures wait for a frame instead of reporting 0 fps.
+            if (cap_now != last_cap || dt > exp_s * 2.0 + 1.0) {
+                cam_fps = (cap_now - last_cap) / dt;
+                view_fps = (shown - last_shown) / dt;
+                last_cap = cap_now;
+                last_shown = shown;
+                t_title = now;
+                if (have_frame) {
+                    sample_stats(disp, disp_type, (size_t)cur_w * cur_h, title_mean, title_max);
                 }
-                if (cnt_v > 0) std::snprintf(px_info, sizeof(px_info), "px(%d,%d)=%.1f(avg%zu)", sx, sy, (double)sum_v / cnt_v, cnt_v);
-                else           std::snprintf(px_info, sizeof(px_info), "px(%d,%d)=n/a", sx, sy);
-            } else {
-                std::snprintf(px_info, sizeof(px_info), "px=n/a");
             }
+        }
 
-            long exp_now = S.exposure_us.load();
-            double max_fps = (exp_now > 0) ? (1e6 / (double)exp_now) : 0.0;
-            double cam_fps = (cap_now - last_cap) / dt;
+        char px_info[96] = "";
+        {
+            int mx = 0, my = 0;
+            SDL_GetMouseState(&mx, &my);
+            const bool frame_matches = disp_roi.active == active_roi_snap.active &&
+                (!disp_roi.active || (disp_roi.x == active_roi_snap.x && disp_roi.y == active_roi_snap.y &&
+                                      disp_roi.w == active_roi_snap.w && disp_roi.h == active_roi_snap.h));
+            const bool over_image = have_frame && !show_help && !shifting_roi && frame_matches &&
+                                    mx < view_w && point_in(mx, my, last_dst_rect);
+            int sx = -1, sy = -1, fx = 0, fy = 0;
+            if (over_image) {
+                fx = std::clamp((int)(((double)(mx - last_dst_rect.x) / last_dst_rect.w) * cur_w), 0, cur_w - 1);
+                fy = std::clamp((int)(((double)(my - last_dst_rect.y) / last_dst_rect.h) * cur_h), 0, cur_h - 1);
+                sx = fx + (disp_roi.active ? disp_roi.x : 0);
+                sy = fy + (disp_roi.active ? disp_roi.y : 0);
+            }
+            const uint32_t value = over_image
+                ? read_pixel_raw(disp, disp_type, cur_w, cur_h, fx, fy) : 0u;
 
-            char title[420];
-            std::snprintf(title, sizeof title,
-                          "FastCatch %s | %s | gain %ld | exp %.1f ms | cam %.1f fps (max %.1f fps) | disp %.1f fps | "
-                          "zoom %.2fx | mean %u max %u | %s",
-                          FASTCATCH_VERSION, dev.model_name.c_str(),
-                          S.gain.load(), exp_now / 1000.0,
-                          cam_fps, max_fps, (shown - last_shown) / dt, zoom, mean, mx, px_info);
+            double avg = 0.0;
+            bool have_avg = false;
+            {
+                std::lock_guard<std::mutex> lk(S.probe.m);
+                if (sx != S.probe.x || sy != S.probe.y) {
+                    S.probe.x = sx;
+                    S.probe.y = sy;
+                    S.probe.clear_locked();
+                }
+                // Right after a move the displayed frame is the first sample.
+                if (over_image && S.probe.count == 0) S.probe.push_locked(value);
+                if (S.probe.count > 0) {
+                    avg = (double)S.probe.sum / (double)S.probe.count;
+                    have_avg = true;
+                }
+            }
+            if (over_image && have_avg) {
+                std::snprintf(px_info, sizeof(px_info), " | px(%d,%d)=%u avg=%.1f",
+                              sx, sy, value, avg);
+            }
+        }
+
+        const double max_fps = 1.0 / exp_s;
+        char title[384];
+        std::snprintf(title, sizeof(title),
+                      "FastCatch | %s | %dx%d | zoom:%.1fx | fps cam %.1f / view %.1f / max %.*f | mean:%05u max:%05u%s",
+                      dev.model_name.c_str(), cur_w, cur_h, zoom, cam_fps, view_fps,
+                      max_fps < 1.0 ? 3 : 1, max_fps, title_mean, title_max, px_info);
+        if (title_shown != title) {
+            title_shown = title;
             SDL_SetWindowTitle(win, title);
-            last_cap = cap_now; last_shown = shown; t_title = now;
         }
     }
 
-    save_current_config();
-    S.rec_stop_req.store(true);
     S.quit.store(true);
     cap.join();
-    { std::lock_guard<std::mutex> lk(S.wq_m); S.writer_stop = true; S.wq_cv.notify_all(); }
+    {
+        std::lock_guard<std::mutex> lk(S.wq_m);
+        S.writer_stop = true;
+        S.wq_cv.notify_all();
+    }
     writer_thr.join();
-    cam->close_camera();
+
+    active_backend->close_camera();
+    if (panel_cache_tex) SDL_DestroyTexture(panel_cache_tex);
+    if (help_label_tex) SDL_DestroyTexture(help_label_tex);
     if (tex) SDL_DestroyTexture(tex);
+    if (bg_tex) SDL_DestroyTexture(bg_tex);
     if (ren) SDL_DestroyRenderer(ren);
     if (win) SDL_DestroyWindow(win);
     SDL_Quit();

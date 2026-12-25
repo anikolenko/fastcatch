@@ -1,96 +1,143 @@
 # FastCatch
 
-Fast live-view viewer and video/frame sequence recorder for astrophotography and meteor monitoring on Linux (C++17, SDL2).
+Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux (C++17, SDL2), with automatic meteor detection. Target system: Ubuntu 22.04 x86_64.
 
-Current version: **2026.12.1**
+Version: **2026.12.18**
+
+
+![FastCatch main window](docs/screenshot.png)
 
 ## Features
 
-- Real-time capture with an asynchronous disk-writer queue (no live-view stalls).
-- Recording formats: **FITS** (`.fits`), compressed **FIT.FZ** (`.fit.fz` via `fpack` with `Loss`, `q16`, `q8`, `q4` modes), and **SER** (`.ser`).
-- Stop recording by frame count or elapsed time.
-- RAW preview modes: `L` (Linear), `S` (Stretch), `A` (AutoSTF).
-- Flexible ROI controls: drag selection, full-sensor preview while shifting ROI, double-click reset.
-- Per-camera configuration files (`camera-<suffix>.cfg`).
-- Modular backend architecture (`ICameraBackend`) for adding new camera SDKs.
+- Svbony (SVBCameraSDK) and ZWO (ASICamera2) cameras, chosen in the terminal if several are connected.
+- RAW high/low bit depth (normally RAW16 / RAW8), exposure, gain, offset (black level).
+- White balance using the **camera's hardware gains**, with manual sliders and a software Auto WB.
+- Preview: `L` linear, `S` stretch, `A` AutoSTF; clipping highlight; crosshair; zoom, pan, ROI.
+- Recording to FITS, FIT.FZ (via `fpack`), SER or AVI through an asynchronous writer queue.
+- Meteor detection with pre-roll / post-roll auto recording.
 
-## Project Structure
-
-```text
-.
-├── fastcatch.cpp          # main(), SDL2 UI, capture_loop, writer_loop, config handling
-├── font10x16.h            # embedded 10x16 bitmap font
-├── camera_backend.h       # shared types (Caps, RoiRect, CameraDeviceInfo) and ICameraBackend interface
-├── svbony_backend.h       # SvbonyCameraBackend declaration and create_svbony_backend()
-├── svbony_backend.cpp     # SVBCameraSDK implementation
-├── Makefile               # build rules
-└── SVBCameraSDK/          # headers and libSVBCameraSDK.so
-```
-
-## Dependencies
-
-- `g++` with C++17 support and `make`
-- SDL2 (`libsdl2-dev`)
-- `libusb-1.0` (`libusb-1.0-0`)
-- SVBONY Camera SDK in `./SVBCameraSDK`
-- *(optional)* `fpack` from `libcfitsio-bin` — required only for **FIT.FZ** recording
-
-Install system packages on Debian/Ubuntu:
+## Requirements and build
 
 ```bash
-sudo apt install build-essential libsdl2-dev libusb-1.0-0 libcfitsio-bin
+sudo apt install build-essential libsdl2-dev libusb-1.0-0-dev libcfitsio-bin libjpeg-dev
 ```
 
-## Build and Run
+`libcfitsio-bin` provides `fpack` and is only needed for FIT.FZ.
+
+SDKs:
+
+- Svbony: headers in `./SVBCameraSDK/include`, library `./SVBCameraSDK/lib/x64/libSVBCameraSDK.so`.
+- ZWO: `ASICamera2.h` in `/usr/include/libasi` (or on the default include path) and `libASICamera2` installed system-wide.
+
+USB access needs the udev rules shipped with each SDK.
 
 ```bash
 make
 ./FastCatch
-```
-
-Clean build artifacts:
-
-```bash
 make clean
+make MJPEG=0   # without MJPEG and libjpeg
+make SVB=0     # without the Svbony SDK
+make ZWO=0     # without the ZWO SDK
 ```
+
+Both camera SDKs are built in by default. A disabled SDK needs neither its headers nor its library. Options can be combined, but at least one SDK must stay enabled. Run `make clean` before changing options.
+
+Paths can be overridden: `make SVB_LIB=... ZWO_LIB=... USB_LIB=...`. The build uses `-march=native`, so the binary may not run on an older CPU.
 
 ## Controls
 
-### Viewing and Navigation
-- **Mouse wheel** — zoom (up to 4x full frame, up to 8x in ROI)
-- **Left drag** — pan view
-- **R** — reset pan (zoom stays unchanged)
-- **L / S / A** (buttons) — preview modes: Linear / Stretch / AutoSTF
-- **Crosshair** — toggle reticle (also shows sensor center when ROI is active)
+| Action | Control |
+|---|---|
+| Zoom (0.25x to 4x, up to 8x in ROI) | Mouse wheel |
+| Pan | Left drag |
+| Reset pan | `R` |
+| Select ROI | Right drag |
+| Full frame | Double left click |
+| Move ROI | `Ctrl` + left drag (`Esc` cancels) |
+| Gain ±5 (±50) | `Up` / `Down` (with `Shift`) |
+| Exposure ±1 unit of the current range | `Left` / `Right` |
+| Help | `H` or **Help** button |
+| Save config and quit | `Q`, `Esc`, Exit button, window close |
 
-### ROI
-- **Right drag** — select a new ROI
-- **Double left click** — reset ROI to full sensor frame
-- **Ctrl + left drag** — temporarily show full sensor frame and shift ROI (release LMB or Ctrl to apply, **Esc** to cancel)
+Exposure ranges: 1-100 us, 1-1000 us, 1-1000 ms, 1-60 s, 1-60 min (limited by the camera).
 
-### Camera and Hotkeys
-- **Up / Down** — adjust Gain (**Shift**: step ±50)
-- **Left / Right** — step Exposure by the current range unit
-- **H** or **Help** button — toggle on-screen help overlay
-- **Q / Esc / Exit button** — save config and quit
+The window title shows: camera model, current resolution, zoom, FPS (camera / screen / maximum for the current exposure, 1/exposure), sampled mean and max of the RAW frame (always 5 digits), and, with the mouse over the image, the sensor coordinates, the RAW pixel value and its average over all camera frames since the mouse stopped there. The average restarts when the mouse moves or capture settings change. On color cameras a pixel belongs to one Bayer channel.
 
-## Camera Configuration
+## Moving the ROI
 
-On first run and exit, settings are saved to `camera-<suffix>.cfg` (derived from the serial number tail or model name): exposure, gain, RAW bit depth, recording format, `fpack q`, output directory and filename prefix, focal length, pixel size, preview mode, zoom/pan, and active ROI.
+`Ctrl` + left drag switches the camera to full frame, so the whole sensor is visible live while the ROI outline is dragged. Releasing returns to ROI capture at the new position. While the camera restarts, the last full frame is shown (or the matching part of it). Moving the ROI stops a recording.
 
-## Adding Support for Another Camera
+## White balance
 
-SDK-specific code is isolated from `fastcatch.cpp`:
+White balance is applied **inside the camera**, so it changes the RAW data: both the preview and the recorded files.
 
-1. Create `<vendor>_backend.h` and `<vendor>_backend.cpp`.
-2. Implement `ICameraBackend` from `camera_backend.h`:
-   - `enumerate()`
-   - `open_camera(int index, CameraDeviceInfo& out_info)`
-   - `set_format_and_start(int img_type, const RoiRect& roi)`
-   - `stop_capture()`
-   - `set_exposure(long exp_us, int& err_code)`
-   - `set_gain(long gain, int& err_code)`
-   - `get_frame(uint8_t* dst, long buf_bytes, int wait_ms, int& err_code)`
-   - `close_camera()`
-3. Add `<vendor>_backend.cpp` to `SRCS` and any SDK include/library flags to `Makefile`.
-4. Wire the new backend factory into `main()` in `fastcatch.cpp`.
+- **R / G / B sliders** show raw SDK register values with the camera's own limits. ZWO has no G gain. Mono cameras have no WB.
+- **Def** restores the camera's default values.
+- **Auto WB** is computed by the program (gray world on RAW data, saturated pixels excluded) and adjusts the R and B gains in small steps until their means match green. The camera's built-in auto WB is not used.
+- Auto WB holds the current gains while recording or while **Auto Det** is on (button shows `AWB hold`), and when the frame is too dark (green mean below 2% of full scale).
+- Moving a slider or pressing **Def** turns Auto WB off.
+
+For calibration frames use the same WB values as for lights. On ZWO cameras R = 50 and B = 50 mean unity gain.
+
+## Recording
+
+- **Format:** FITS, FIT.FZ, SER or AVI.
+- **Stop by:** number of frames or seconds. Recording also stops if free space drops below 0.5 GiB, or if ROI or bit depth changes.
+- **Save Dir** (default `./camera-images`), **Prefix**, **Focal (mm)**, **Pixel (um)**.
+- File names: `[prefix-]MODEL-SN-YYYYMMDD-HHMMSSmmm[-n].ext`, local time of the frame.
+- FITS headers: `DATE-OBS` (UTC) and `DATE-LOC` (local) of the exposure start, estimated as frame arrival time minus exposure; exposure, gain, focal length, pixel size, Bayer pattern, camera model, `OFFSET`, `CCD-TEMP` (if reported), `XBINNING`/`YBINNING`, `XORGSUBF`/`YORGSUBF` (ROI origin), `WB_R`/`WB_B` (color cameras, SDK units), `SWCREATE`.
+- SER contains per-frame timestamps. Set `FASTCATCH_SER_MONO=1` to mark color data as mono.
+- FIT.FZ is lossless. After 3 `fpack` failures in a row the program writes plain FITS until **Reset BG** is pressed.
+- AVI is 8-bit (color cameras: debayered, mono: gray). **Loss** stores uncompressed frames (the 16 to 8 bit conversion still discards data), **MJPG min** is JPEG quality 95 without chroma subsampling, **MJPG max** is quality 70 (smallest files).
+- AVI takes the preview mode (`L` / `S` / `A`) and its stretch levels at the moment recording starts. FITS and SER are always unmodified RAW. It is meant for viewing clips; use SER or FITS for processing. A new part (`_p2`, `_p3`, ...) starts before 2 GB. The playback rate is the average capture rate.
+
+Status line: `S` saved, `D` dropped, `Q` writer queue length/capacity, `El` elapsed time, `Skip` frames dropped by the camera SDK during the recording.
+
+## Meteor detection
+
+The frame is split into a grid of cells; each cell is compared with a slowly adapting background and noise estimate. A trigger needs enough active cells, including a connected cluster, in at least 2 consecutive analysed frames. Frame-wide changes (clouds, lights) are rejected.
+
+| Control | Meaning |
+|---|---|
+| Auto Det | Enable detection and auto recording |
+| DryRun | Count events without recording |
+| Reset BG | Rebuild the background |
+| Pre | Frames kept in RAM before the trigger (limit 256 MB) |
+| Post | Seconds recorded after the signal ends |
+| Sig | Threshold in noise sigmas |
+| Cell | Minimum number of active cells |
+
+Status: `M:OFF/IDLE/DET/DRY/POST`, `c` active cells, `s` score, `ev` events, `wd` frames skipped by the detector.
+
+## Configuration
+
+Settings are saved on exit to `camera-<suffix>.cfg` **in the current working directory** (suffix: last 6 characters of the serial number, or the model name).
+
+Keys available only in the file:
+
+| Key | Default |
+|---|---|
+| `meteor_grid_step` | 8 |
+| `meteor_min_cluster_cells` | 2 |
+| `meteor_min_diff_norm` | 0.02 |
+| `meteor_min_bg_norm` | 0.003 |
+| `meteor_hold_frames` | 6 |
+| `meteor_max_duration_s` | 25 |
+| `meteor_cooldown_s` | 1 |
+
+WB is stored as `auto_wb`, `wb_hw_r`, `wb_hw_g`, `wb_hw_b`.
+
+## Project structure
+
+| File | Contents |
+|---|---|
+| `fastcatch.cpp` | UI, capture and writer threads, FITS/SER writers, config |
+| `camera_backend.h` | `ICameraBackend` interface and shared types |
+| `svbony_backend.*`, `zwo_backend.*` | SDK implementations |
+| `meteor_detector.*` | Detection algorithm |
+| `meteor_worker.h` | Detector thread |
+| `meteor_pre_roll.h` | Pre-roll ring buffer |
+| `avi_writer.h` | AVI writer |
+| `font10x16.h` | Bitmap font |
+
+To add a camera vendor: implement `ICameraBackend`, add the source and libraries to the `Makefile`, and add its cameras to the list in `main()`.

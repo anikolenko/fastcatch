@@ -1,13 +1,17 @@
 #include "svbony_backend.h"
-#include "./SVBCameraSDK/include/SVBCameraSDK.h"
+
+#include <SVBCameraSDK.h>
 
 #include <algorithm>
 #include <cstdio>
-#include <thread>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
 
 namespace {
 
-CameraBayerPattern map_bayer(SVB_BAYER_PATTERN p) {
+static CameraBayerPattern map_svb_bayer(SVB_BAYER_PATTERN p) {
     switch (p) {
         case SVB_BAYER_RG: return CAM_BAYER_RG;
         case SVB_BAYER_BG: return CAM_BAYER_BG;
@@ -17,282 +21,278 @@ CameraBayerPattern map_bayer(SVB_BAYER_PATTERN p) {
     }
 }
 
-int map_img_type(int t) {
+static SVB_IMG_TYPE map_fmt_to_svb(int fmt) {
+    switch (fmt) {
+        case CAM_FMT_RAW8:  return SVB_IMG_RAW8;
+        case CAM_FMT_RAW16: return SVB_IMG_RAW16;
+        default:            return SVB_IMG_RAW16;
+    }
+}
+
+static int map_svb_to_fmt(SVB_IMG_TYPE t) {
     switch (t) {
         case SVB_IMG_RAW8:  return CAM_FMT_RAW8;
-        case SVB_IMG_RAW10: return CAM_FMT_RAW10;
-        case SVB_IMG_RAW12: return CAM_FMT_RAW12;
-        case SVB_IMG_RAW14: return CAM_FMT_RAW14;
         case SVB_IMG_RAW16: return CAM_FMT_RAW16;
-        default:            return CAM_FMT_RAW8;
+        default:            return CAM_FMT_RAW16;
     }
 }
 
-SVB_IMG_TYPE unmap_img_type(int t) {
-    switch (t) {
-        case CAM_FMT_RAW8:  return SVB_IMG_RAW8;
-        case CAM_FMT_RAW10: return SVB_IMG_RAW10;
-        case CAM_FMT_RAW12: return SVB_IMG_RAW12;
-        case CAM_FMT_RAW14: return SVB_IMG_RAW14;
-        case CAM_FMT_RAW16: return SVB_IMG_RAW16;
-        default:            return SVB_IMG_RAW8;
-    }
-}
-
-class SvbonyCameraBackend final : public ICameraBackend {
+class SvbonyBackend final : public ICameraBackend {
 public:
-    ~SvbonyCameraBackend() override { close_camera(); }
+    ~SvbonyBackend() override { close_camera(); }
 
     std::vector<CameraDescriptor> enumerate() override {
-        std::vector<CameraDescriptor> list;
+        std::vector<CameraDescriptor> out;
         int n = SVBGetNumOfConnectedCameras();
+        if (n <= 0) return out;
+
+        out.reserve((size_t)n);
         for (int i = 0; i < n; ++i) {
             SVB_CAMERA_INFO info{};
-            if (SVBGetCameraInfo(&info, i) == SVB_SUCCESS) {
-                CameraDescriptor d;
-                d.index = i;
-                d.backend_name = "SVBCameraSDK";
-                d.model_name = info.FriendlyName;
-                d.serial_number = info.CameraSN;
-                list.push_back(std::move(d));
-            }
+            if (SVBGetCameraInfo(&info, i) != SVB_SUCCESS) continue;
+
+            CameraDescriptor d{};
+            d.backend_name = "SVB";
+            d.index = i;
+            d.model_name = info.FriendlyName;
+            d.serial_number = info.CameraSN;
+            out.push_back(std::move(d));
         }
-        return list;
+        return out;
     }
 
     bool open_camera(int index, CameraDeviceInfo& out_info) override {
         close_camera();
+
         SVB_CAMERA_INFO info{};
         if (SVBGetCameraInfo(&info, index) != SVB_SUCCESS) return false;
-        id_ = info.CameraID;
-        if (SVBOpenCamera(id_) != SVB_SUCCESS) {
-            id_ = -1;
-            return false;
-        }
+        if (SVBOpenCamera(info.CameraID) != SVB_SUCCESS) return false;
 
         SVB_CAMERA_PROPERTY prop{};
-        if (SVBGetCameraProperty(id_, &prop) != SVB_SUCCESS) {
-            close_camera();
+        if (SVBGetCameraProperty(info.CameraID, &prop) != SVB_SUCCESS) {
+            SVBCloseCamera(info.CameraID);
             return false;
         }
 
-        W_ = prop.MaxWidth;
-        H_ = prop.MaxHeight;
-        color_ = (prop.IsColorCam == SVB_TRUE);
+        cam_id_ = info.CameraID;
+        cam_index_ = index;
+        dev_info_ = CameraDeviceInfo{};
+        dev_info_.backend_name = "SVB";
+        dev_info_.model_name = info.FriendlyName;
+        dev_info_.serial_number = info.CameraSN;
+        dev_info_.width = (int)prop.MaxWidth;
+        dev_info_.height = (int)prop.MaxHeight;
+        dev_info_.is_color = (prop.IsColorCam != SVB_FALSE);
+        dev_info_.bayer = map_svb_bayer(prop.BayerPattern);
 
-        bool has_raw8 = false, has_raw12 = false, has_raw16 = false;
-        for (int i = 0; i < 8 && prop.SupportedVideoFormat[i] != SVB_IMG_END; ++i) {
-            int t = prop.SupportedVideoFormat[i];
-            if (t == SVB_IMG_RAW8)  has_raw8 = true;
-            if (t == SVB_IMG_RAW12) has_raw12 = true;
-            if (t == SVB_IMG_RAW16) has_raw16 = true;
+        float px_um = 0.0f;
+        if (SVBGetSensorPixelSize(cam_id_, &px_um) == SVB_SUCCESS && px_um > 0.0f) {
+            dev_info_.pixel_size_um = (double)px_um;
         }
 
-        int def_raw = CAM_FMT_RAW8;
-        if (has_raw16)      def_raw = CAM_FMT_RAW16;
-        else if (has_raw12) def_raw = CAM_FMT_RAW12;
-        else if (has_raw8)  def_raw = CAM_FMT_RAW8;
-        else if (prop.SupportedVideoFormat[0] != SVB_IMG_END) {
-            def_raw = map_img_type(prop.SupportedVideoFormat[0]);
+        SVB_SN sn{};
+        if (SVBGetSerialNumber(cam_id_, &sn) == SVB_SUCCESS) {
+            std::string sn_hex;
+            sn_hex.reserve(16);
+            for (int k = 0; k < 8; ++k) {
+                char b[4];
+                std::snprintf(b, sizeof(b), "%02x", (unsigned)sn.id[k]);
+                sn_hex += b;
+            }
+            if (!sn_hex.empty() && sn_hex != "0000000000000000") {
+                dev_info_.serial_number = sn_hex;
+            }
         }
 
-        int hi_raw = has_raw16 ? CAM_FMT_RAW16 : (has_raw12 ? CAM_FMT_RAW12 : def_raw);
-        int lo_raw = has_raw8  ? CAM_FMT_RAW8  : def_raw;
-
-        SVBSetROIFormat(id_, 0, 0, W_, H_, 1);
-
-        Caps c_speed = query_caps(SVB_FRAME_SPEED_MODE);
-        if (c_speed.ok) {
-            SVBSetControlValue(id_, SVB_FRAME_SPEED_MODE, c_speed.max, SVB_FALSE);
+        bool has_raw8 = false;
+        bool has_raw16 = false;
+        for (int t = 0; t < 8; ++t) {
+            SVB_IMG_TYPE it = prop.SupportedVideoFormat[t];
+            if (it == SVB_IMG_END) break;
+            if (it == SVB_IMG_RAW8)  has_raw8 = true;
+            if (it == SVB_IMG_RAW16) has_raw16 = true;
         }
 
-        Caps c_gain = query_caps(SVB_GAIN);
-        Caps c_exp  = query_caps(SVB_EXPOSURE);
-        if (!c_gain.ok) { c_gain.min = 0;  c_gain.max = 500;      c_gain.def = 100;   c_gain.ok = true; }
-        if (!c_exp.ok)  { c_exp.min  = 10; c_exp.max  = 10000000; c_exp.def  = 30000; c_exp.ok  = true; }
+        dev_info_.high_raw_type = has_raw16 ? CAM_FMT_RAW16 : CAM_FMT_RAW8;
+        dev_info_.low_raw_type  = has_raw8  ? CAM_FMT_RAW8  : dev_info_.high_raw_type;
+        dev_info_.default_raw_type = has_raw16 ? CAM_FMT_RAW16 : CAM_FMT_RAW8;
 
-#ifdef SVB_WB_R
-        Caps c_wb_r = query_caps(SVB_WB_R);
-#else
-        Caps c_wb_r{};
-#endif
-#ifdef SVB_WB_G
-        Caps c_wb_g = query_caps(SVB_WB_G);
-#else
-        Caps c_wb_g{};
-#endif
-#ifdef SVB_WB_B
-        Caps c_wb_b = query_caps(SVB_WB_B);
-#else
-        Caps c_wb_b{};
-#endif
-        bool auto_wb_ok = false;
-#ifdef SVB_AUTO_WB
-        Caps c_awb = query_caps(SVB_AUTO_WB);
-        auto_wb_ok = c_awb.ok;
-#endif
+        dev_info_.roi_step_x = 2;
+        dev_info_.roi_step_y = 2;
+        dev_info_.roi_step_w = 8;
+        dev_info_.roi_step_h = 2;
 
-        out_info.backend_name     = "SVBCameraSDK";
-        out_info.model_name       = info.FriendlyName;
-        out_info.serial_number    = info.CameraSN;
-        out_info.width            = W_;
-        out_info.height           = H_;
-        out_info.is_color         = color_;
-        out_info.bayer            = map_bayer(prop.BayerPattern);
-        out_info.default_raw_type = def_raw;
-        out_info.high_raw_type    = hi_raw;
-        out_info.low_raw_type     = lo_raw;
-        out_info.roi_step_x       = 2;
-        out_info.roi_step_y       = 2;
-        out_info.roi_step_w       = 8;
-        out_info.roi_step_h       = 2;
-        out_info.gain_caps        = c_gain;
-        out_info.exp_caps         = c_exp;
-        out_info.wb_r_caps        = c_wb_r;
-        out_info.wb_g_caps        = c_wb_g;
-        out_info.wb_b_caps        = c_wb_b;
-        out_info.supports_auto_wb = auto_wb_ok;
+        query_controls();
+
+        out_info = dev_info_;
+        opened_ = true;
         return true;
-    }
-
-    bool set_format_and_start(int img_type, const RoiRect& roi) override {
-        if (id_ < 0) return false;
-        if (capturing_) {
-            SVBStopVideoCapture(id_);
-            capturing_ = false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
-        }
-
-        SVB_IMG_TYPE svb_type = unmap_img_type(img_type);
-        SVB_ERROR_CODE e = SVBSetOutputImageType(id_, svb_type);
-        if (e != SVB_SUCCESS) {
-            std::fprintf(stderr, "SVBSetOutputImageType(%d) error %d\n", (int)svb_type, (int)e);
-            return false;
-        }
-
-        int rx = 0, ry = 0, rw = W_, rh = H_;
-        if (roi.active && roi.w >= 64 && roi.h >= 64 &&
-            roi.x + roi.w <= W_ && roi.y + roi.h <= H_) {
-            rx = (roi.x / 2) * 2;
-            ry = (roi.y / 2) * 2;
-            rw = (roi.w / 8) * 8;
-            rh = (roi.h / 2) * 2;
-        }
-
-        e = SVBSetROIFormat(id_, rx, ry, rw, rh, 1);
-        if (e != SVB_SUCCESS) {
-            std::fprintf(stderr, "SVBSetROIFormat(%d,%d,%dx%d) error %d, fallback full\n",
-                         rx, ry, rw, rh, (int)e);
-            SVBSetROIFormat(id_, 0, 0, W_, H_, 1);
-        }
-
-        e = SVBStartVideoCapture(id_);
-        if (e != SVB_SUCCESS) {
-            std::fprintf(stderr, "SVBStartVideoCapture error %d\n", (int)e);
-            return false;
-        }
-        capturing_ = true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        return true;
-    }
-
-    void stop_capture() override {
-        if (id_ >= 0 && capturing_) {
-            SVBStopVideoCapture(id_);
-            capturing_ = false;
-        }
-    }
-
-    bool set_exposure(long exp_us, int& err_code) override {
-        if (id_ < 0) { err_code = -1; return false; }
-        SVB_ERROR_CODE e = SVBSetControlValue(id_, SVB_EXPOSURE, exp_us, SVB_FALSE);
-        err_code = (int)e;
-        return e == SVB_SUCCESS;
-    }
-
-    bool set_gain(long gain, int& err_code) override {
-        if (id_ < 0) { err_code = -1; return false; }
-        SVB_ERROR_CODE e = SVBSetControlValue(id_, SVB_GAIN, gain, SVB_FALSE);
-        err_code = (int)e;
-        return e == SVB_SUCCESS;
-    }
-
-    bool set_wb_channels(long r, long g, long b, int& err_code) override {
-        (void)r; (void)g; (void)b;
-        err_code = 0;
-        if (id_ < 0) { err_code = -1; return false; }
-        bool any_ok = false;
-#ifdef SVB_WB_R
-        if (SVBSetControlValue(id_, SVB_WB_R, r, SVB_FALSE) == SVB_SUCCESS) any_ok = true;
-#endif
-#ifdef SVB_WB_G
-        if (SVBSetControlValue(id_, SVB_WB_G, g, SVB_FALSE) == SVB_SUCCESS) any_ok = true;
-#endif
-#ifdef SVB_WB_B
-        if (SVBSetControlValue(id_, SVB_WB_B, b, SVB_FALSE) == SVB_SUCCESS) any_ok = true;
-#endif
-        return any_ok;
-    }
-
-    bool set_auto_wb(bool enabled, int& err_code) override {
-        err_code = 0;
-        if (id_ < 0) { err_code = -1; return false; }
-#ifdef SVB_AUTO_WB
-        SVB_ERROR_CODE e = SVBSetControlValue(id_, SVB_AUTO_WB, enabled ? 1 : 0, SVB_FALSE);
-        err_code = (int)e;
-        return e == SVB_SUCCESS;
-#else
-        (void)enabled;
-        return false;
-#endif
-    }
-
-    int get_frame(uint8_t* dst, long buf_bytes, int wait_ms, int& err_code) override {
-        if (id_ < 0 || !capturing_ || !dst || buf_bytes <= 0) {
-            err_code = -1;
-            return -1;
-        }
-        SVB_ERROR_CODE r = SVBGetVideoData(id_, dst, buf_bytes, wait_ms);
-        err_code = (int)r;
-        if (r == SVB_SUCCESS) return 1;
-        if (r == SVB_ERROR_TIMEOUT) return 0;
-        return -1;
     }
 
     void close_camera() override {
         stop_capture();
-        if (id_ >= 0) {
-            SVBCloseCamera(id_);
-            id_ = -1;
+        if (opened_ && cam_id_ >= 0) {
+            SVBCloseCamera(cam_id_);
         }
+        cam_id_ = -1;
+        cam_index_ = -1;
+        opened_ = false;
+        streaming_ = false;
+    }
+
+    bool set_format_and_start(int raw_fmt, const RoiRect& roi) override {
+        if (!opened_) return false;
+        stop_capture();
+
+        SVB_IMG_TYPE svb_fmt = map_fmt_to_svb(raw_fmt);
+        if (SVBSetOutputImageType(cam_id_, svb_fmt) != SVB_SUCCESS) {
+            return false;
+        }
+
+        int w = dev_info_.width;
+        int h = dev_info_.height;
+        int x = 0;
+        int y = 0;
+        int bin = 1;
+
+        if (roi.active && roi.w > 0 && roi.h > 0) {
+            w = std::clamp(roi.w, 64, dev_info_.width);
+            h = std::clamp(roi.h, 64, dev_info_.height);
+            x = std::clamp(roi.x, 0, std::max(0, dev_info_.width - w));
+            y = std::clamp(roi.y, 0, std::max(0, dev_info_.height - h));
+        }
+
+        if (SVBSetROIFormat(cam_id_, x, y, w, h, bin) != SVB_SUCCESS) {
+            return false;
+        }
+
+        cur_fmt_ = map_svb_to_fmt(svb_fmt);
+        cur_w_ = w;
+        cur_h_ = h;
+
+        if (SVBStartVideoCapture(cam_id_) != SVB_SUCCESS) {
+            return false;
+        }
+        streaming_ = true;
+        return true;
+    }
+
+    void stop_capture() override {
+        if (opened_ && streaming_ && cam_id_ >= 0) {
+            SVBStopVideoCapture(cam_id_);
+        }
+        streaming_ = false;
+    }
+
+    bool set_exposure(long exp_us, int& err_code) override {
+        if (!opened_) { err_code = -1; return false; }
+        SVB_ERROR_CODE ec = SVBSetControlValue(cam_id_, SVB_EXPOSURE, exp_us, SVB_FALSE);
+        err_code = (int)ec;
+        return ec == SVB_SUCCESS;
+    }
+
+    bool set_gain(long gain, int& err_code) override {
+        if (!opened_) { err_code = -1; return false; }
+        SVB_ERROR_CODE ec = SVBSetControlValue(cam_id_, SVB_GAIN, gain, SVB_FALSE);
+        err_code = (int)ec;
+        return ec == SVB_SUCCESS;
+    }
+
+    bool set_offset(long offset, int& err_code) override {
+        if (!opened_ || !dev_info_.offset_caps.ok) {
+            err_code = -1;
+            return false;
+        }
+        long v = std::clamp(offset, dev_info_.offset_caps.min, dev_info_.offset_caps.max);
+        SVB_ERROR_CODE ec = SVBSetControlValue(cam_id_, SVB_BLACK_LEVEL, v, SVB_FALSE);
+        err_code = (int)ec;
+        return ec == SVB_SUCCESS;
+    }
+
+    bool set_wb_channels(long r, long g, long b, int& err_code) override {
+        if (!opened_) { err_code = -1; return false; }
+        SVB_ERROR_CODE er = dev_info_.wb_r_caps.ok
+            ? SVBSetControlValue(cam_id_, SVB_WB_R, std::clamp(r, dev_info_.wb_r_caps.min, dev_info_.wb_r_caps.max), SVB_FALSE)
+            : SVB_SUCCESS;
+        SVB_ERROR_CODE eg = dev_info_.wb_g_caps.ok
+            ? SVBSetControlValue(cam_id_, SVB_WB_G, std::clamp(g, dev_info_.wb_g_caps.min, dev_info_.wb_g_caps.max), SVB_FALSE)
+            : SVB_SUCCESS;
+        SVB_ERROR_CODE eb = dev_info_.wb_b_caps.ok
+            ? SVBSetControlValue(cam_id_, SVB_WB_B, std::clamp(b, dev_info_.wb_b_caps.min, dev_info_.wb_b_caps.max), SVB_FALSE)
+            : SVB_SUCCESS;
+        if (er != SVB_SUCCESS) err_code = (int)er;
+        else if (eg != SVB_SUCCESS) err_code = (int)eg;
+        else err_code = (int)eb;
+        return (er == SVB_SUCCESS && eg == SVB_SUCCESS && eb == SVB_SUCCESS);
+    }
+
+    long get_dropped_frames() override {
+        if (!opened_ || !streaming_) return -1;
+        int n = 0;
+        return SVBGetDroppedFrames(cam_id_, &n) == SVB_SUCCESS ? (long)n : -1L;
+    }
+
+    bool get_temperature(double& celsius) override {
+        if (!opened_) return false;
+        long v = 0;
+        SVB_BOOL is_auto = SVB_FALSE;
+        if (SVBGetControlValue(cam_id_, SVB_CURRENT_TEMPERATURE, &v, &is_auto) != SVB_SUCCESS) return false;
+        celsius = v / 10.0;  // SDK unit is 0.1 C
+        return true;
+    }
+
+    int get_frame(uint8_t* dst, long dst_bytes, int wait_ms, int& err_code) override {
+        if (!opened_ || !streaming_ || !dst || dst_bytes <= 0) {
+            err_code = -1;
+            return -1;
+        }
+        SVB_ERROR_CODE ec = SVBGetVideoData(cam_id_, dst, dst_bytes, wait_ms);
+        err_code = (int)ec;
+        if (ec == SVB_SUCCESS) return 1;
+        if (ec == SVB_ERROR_TIMEOUT) return 0;
+        return -1;
     }
 
 private:
-    Caps query_caps(SVB_CONTROL_TYPE t) const {
-        Caps c;
-        int n = 0;
-        if (id_ < 0 || SVBGetNumOfControls(id_, &n) != SVB_SUCCESS) return c;
-        for (int i = 0; i < n; ++i) {
-            SVB_CONTROL_CAPS cc{};
-            if (SVBGetControlCaps(id_, i, &cc) == SVB_SUCCESS && cc.ControlType == t) {
-                c.min = cc.MinValue;
-                c.max = cc.MaxValue;
-                c.def = cc.DefaultValue;
-                c.ok = true;
-                break;
+    void query_controls() {
+        int num_ctrl = 0;
+        if (SVBGetNumOfControls(cam_id_, &num_ctrl) != SVB_SUCCESS) return;
+
+        dev_info_.offset_caps.ok = false;
+        for (int i = 0; i < num_ctrl; ++i) {
+            SVB_CONTROL_CAPS caps{};
+            if (SVBGetControlCaps(cam_id_, i, &caps) != SVB_SUCCESS) continue;
+
+            Caps c{};
+            c.ok = (caps.IsWritable != SVB_FALSE);
+            c.min = caps.MinValue;
+            c.max = caps.MaxValue;
+            c.def = caps.DefaultValue;
+
+            switch (caps.ControlType) {
+                case SVB_EXPOSURE:    dev_info_.exp_caps = c; break;
+                case SVB_GAIN:        dev_info_.gain_caps = c; break;
+                case SVB_BLACK_LEVEL: dev_info_.offset_caps = c; break;
+                case SVB_WB_R:        dev_info_.wb_r_caps = c; break;
+                case SVB_WB_G:        dev_info_.wb_g_caps = c; break;
+                case SVB_WB_B:        dev_info_.wb_b_caps = c; break;
+                default: break;
             }
         }
-        return c;
     }
 
-    int id_ = -1;
-    int W_ = 0, H_ = 0;
-    bool color_ = false;
-    bool capturing_ = false;
+    int cam_id_ = -1;
+    int cam_index_ = -1;
+    bool opened_ = false;
+    bool streaming_ = false;
+    int cur_fmt_ = CAM_FMT_RAW16;
+    int cur_w_ = 0;
+    int cur_h_ = 0;
+    CameraDeviceInfo dev_info_{};
 };
 
 } // namespace
 
 std::unique_ptr<ICameraBackend> create_svbony_backend() {
-    return std::make_unique<SvbonyCameraBackend>();
+    return std::make_unique<SvbonyBackend>();
 }

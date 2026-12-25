@@ -5,9 +5,26 @@
 #include <vector>
 #include <cstdint>
 
+enum CameraBayerPattern {
+    CAM_BAYER_RG = 0,
+    CAM_BAYER_BG = 1,
+    CAM_BAYER_GR = 2,
+    CAM_BAYER_GB = 3
+};
+
+enum CameraRawFormat {
+    CAM_FMT_RAW8  = 0,
+    CAM_FMT_RAW10 = 1,
+    CAM_FMT_RAW12 = 2,
+    CAM_FMT_RAW14 = 3,
+    CAM_FMT_RAW16 = 4
+};
+
 struct Caps {
-    long min = 0, max = 0, def = 0;
     bool ok = false;
+    long min = 0;
+    long max = 0;
+    long def = 0;
 };
 
 struct RoiRect {
@@ -19,25 +36,10 @@ struct RoiRect {
 };
 
 struct CameraDescriptor {
-    int index = -1;
     std::string backend_name;
+    int index = 0;
     std::string model_name;
     std::string serial_number;
-};
-
-enum CameraPixelFormat {
-    CAM_FMT_RAW8  = 0,
-    CAM_FMT_RAW10 = 1,
-    CAM_FMT_RAW12 = 2,
-    CAM_FMT_RAW14 = 3,
-    CAM_FMT_RAW16 = 4,
-};
-
-enum CameraBayerPattern {
-    CAM_BAYER_RG = 0,
-    CAM_BAYER_BG = 1,
-    CAM_BAYER_GR = 2,
-    CAM_BAYER_GB = 3,
 };
 
 struct CameraDeviceInfo {
@@ -46,21 +48,22 @@ struct CameraDeviceInfo {
     std::string serial_number;
     int width = 0;
     int height = 0;
+    double pixel_size_um = 0.0;
     bool is_color = false;
     CameraBayerPattern bayer = CAM_BAYER_RG;
-    int default_raw_type = CAM_FMT_RAW8;
-    int high_raw_type    = CAM_FMT_RAW12;
-    int low_raw_type     = CAM_FMT_RAW8;
+    int high_raw_type = CAM_FMT_RAW16;
+    int low_raw_type = CAM_FMT_RAW8;
+    int default_raw_type = CAM_FMT_RAW16;
     int roi_step_x = 2;
     int roi_step_y = 2;
     int roi_step_w = 8;
     int roi_step_h = 2;
-    Caps gain_caps;
-    Caps exp_caps;
-    Caps wb_r_caps;
-    Caps wb_g_caps;
-    Caps wb_b_caps;
-    bool supports_auto_wb = false;
+    Caps exp_caps{};
+    Caps gain_caps{};
+    Caps offset_caps{};
+    Caps wb_r_caps{};
+    Caps wb_g_caps{};
+    Caps wb_b_caps{};
 };
 
 class ICameraBackend {
@@ -68,20 +71,22 @@ public:
     virtual ~ICameraBackend() = default;
     virtual std::vector<CameraDescriptor> enumerate() = 0;
     virtual bool open_camera(int index, CameraDeviceInfo& out_info) = 0;
-    virtual bool set_format_and_start(int img_type, const RoiRect& roi) = 0;
+    virtual void close_camera() = 0;
+    virtual bool set_format_and_start(int raw_fmt, const RoiRect& roi) = 0;
     virtual void stop_capture() = 0;
     virtual bool set_exposure(long exp_us, int& err_code) = 0;
     virtual bool set_gain(long gain, int& err_code) = 0;
-    virtual bool set_wb_channels(long r, long g, long b, int& err_code) {
-        (void)r; (void)g; (void)b;
-        err_code = 0;
+    virtual bool set_offset(long offset, int& err_code) {
+        (void)offset;
+        err_code = -1;
         return false;
     }
-    virtual bool set_auto_wb(bool enabled, int& err_code) {
-        (void)enabled;
-        err_code = 0;
-        return false;
-    }
-    virtual int  get_frame(uint8_t* dst, long buf_bytes, int wait_ms, int& err_code) = 0;
-    virtual void close_camera() = 0;
+    // Writes hardware white-balance gains in SDK units (see wb_*_caps) and keeps
+    // the camera's own auto WB switched off. Auto WB is computed by the program.
+    virtual bool set_wb_channels(long r, long g, long b, int& err_code) = 0;
+    // Frames dropped by the SDK since capture start, -1 if unknown.
+    virtual long get_dropped_frames() { return -1; }
+    // Sensor temperature in deg C, false if the camera does not report it.
+    virtual bool get_temperature(double&) { return false; }
+    virtual int get_frame(uint8_t* dst, long dst_bytes, int wait_ms, int& err_code) = 0;
 };
