@@ -30,7 +30,7 @@ SDL_LIBS  ?= $(shell sdl2-config --libs)
 LDFLAGS    = -lpthread
 
 TARGET     = FastCatch
-SRCS       = fastcatch.cpp meteor_detector.cpp
+SRCS       = fastcatch.cpp meteor_detector.cpp platform.cpp
 CAM_LIBS   =
 
 ifeq ($(SVB),1)
@@ -52,7 +52,7 @@ endif
 
 OBJS       = $(SRCS:.cpp=.o)
 # Everything any configuration can produce, for "make clean".
-ALL_OBJS   = fastcatch.o meteor_detector.o svbony_backend.o zwo_backend.o
+ALL_OBJS   = fastcatch.o meteor_detector.o platform.o svbony_backend.o zwo_backend.o
 
 .PHONY: all clean
 

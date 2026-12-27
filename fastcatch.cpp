@@ -12,8 +12,10 @@
 //       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.18"
+#define FASTCATCH_VERSION "2026.12.21"
 
+#include <limits>
+#define SDL_MAIN_HANDLED  // plain main() on Windows too
 #include <SDL2/SDL.h>
 #include "camera_backend.h"
 #ifndef FASTCATCH_NO_SVB
@@ -26,6 +28,7 @@
 #include "meteor_detector.h"
 #include "meteor_pre_roll.h"
 #include "meteor_worker.h"
+#include "platform.h"
 #include "avi_writer.h"
 
 #include <algorithm>
@@ -313,30 +316,12 @@ static double query_free_space_gb(const std::string& dir_str) {
     return (double)si.available / GIB;
 }
 
-static uint64_t query_available_ram_bytes() {
-    std::ifstream in("/proc/meminfo");
-    std::string key;
-    uint64_t kb = 0;
-    while (in >> key >> kb) {
-        if (key == "MemAvailable:") {
-            return kb * 1024ULL;
-        }
-        in.ignore(1024, '\n');
-    }
-    return 1024ULL * 1024ULL * 1024ULL;
-}
-
 static size_t compute_queue_capacity(size_t frame_bytes) {
-    uint64_t avail = query_available_ram_bytes();
+    uint64_t avail = platform::available_ram_bytes();
     uint64_t budget = (uint64_t)((double)avail * 0.70);
     size_t denom = std::max<size_t>(1, frame_bytes + 4096);
     size_t cap = (size_t)(budget / denom);
     return std::clamp<size_t>(cap, 4, 512);
-}
-
-static bool has_fpack_tool() {
-    if (std::system("command -v fpack >/dev/null 2>&1") == 0) return true;
-    return std::system("fpack -V >/dev/null 2>&1") == 0;
 }
 
 static int64_t unix_to_filetime_100ns(std::chrono::system_clock::time_point tp) {
@@ -387,6 +372,11 @@ static constexpr ExpRangeSpec EXP_RANGES[EXP_RANGE_COUNT] = {
     { EXP_RANGE_MIN_60,  "1-60m",    "m",  60000000L, 1L, 60L   },
 };
 
+// long is 32-bit on Windows, so exposure arithmetic is done in 64 bits.
+static long to_long_sat(int64_t v) {
+    return (long)std::clamp<int64_t>(v, std::numeric_limits<long>::min(), std::numeric_limits<long>::max());
+}
+
 static long range_min_us(ExpRangeId r, const Caps& exp_caps) {
     const auto& spec = EXP_RANGES[(int)r];
     long v = spec.min_units * spec.unit_us;
@@ -396,7 +386,7 @@ static long range_min_us(ExpRangeId r, const Caps& exp_caps) {
 
 static long range_max_us(ExpRangeId r, const Caps& exp_caps) {
     const auto& spec = EXP_RANGES[(int)r];
-    long v = spec.max_units * spec.unit_us;
+    long v = to_long_sat((int64_t)spec.max_units * spec.unit_us);
     if (exp_caps.ok) v = std::min(v, exp_caps.max);
     long min_u = range_min_us(r, exp_caps);
     return std::max(min_u, v);
@@ -416,8 +406,8 @@ static long exp_us_to_range_units(long exp_us, ExpRangeId r, const Caps& exp_cap
     long rmax = range_max_us(r, exp_caps);
     long clamped = std::max(rmin, std::min(rmax, exp_us));
     long step = std::max(1L, spec.unit_us);
-    long u = (clamped + step / 2) / step;
-    long min_u = std::max(1L, (rmin + step - 1) / step);
+    long u = (long)(((int64_t)clamped + step / 2) / step);
+    long min_u = std::max(1L, (long)(((int64_t)rmin + step - 1) / step));
     long max_u = std::max(min_u, rmax / step);
     return std::max(min_u, std::min(max_u, u));
 }
@@ -425,7 +415,7 @@ static long exp_us_to_range_units(long exp_us, ExpRangeId r, const Caps& exp_cap
 static long range_units_to_exp_us(long units, ExpRangeId r, const Caps& exp_caps) {
     const auto& spec = EXP_RANGES[(int)r];
     long u = std::max(spec.min_units, std::min(spec.max_units, units));
-    return clampl(u * spec.unit_us, exp_caps);
+    return clampl(to_long_sat((int64_t)u * spec.unit_us), exp_caps);
 }
 
 static std::string sanitize_token(const std::string& s) {
@@ -460,8 +450,7 @@ static std::string make_base_filename(const std::string& model_raw, const std::s
     int msec = (int)std::clamp<long long>(
         duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000, 0, 999);
 
-    std::tm tm_local{};
-    localtime_r(&tt, &tm_local);
+    const std::tm tm_local = platform::local_time(tt);
 
     char ts[64];
     std::snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d%02d%02d%03d",
@@ -521,6 +510,8 @@ struct CameraConfig {
     int clip_color = CLIP_GREEN;
     int preview_mode = PREV_LINEAR;
     bool auto_wb = false;
+    long usb_bw = -1;     // -1 = camera default
+    long usb_speed = -1;
     long wb_r = -1;   // hardware units, -1 = camera default
     long wb_g = -1;
     long wb_b = -1;
@@ -580,6 +571,8 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
             else if (k == "preview_mode")   cfg.preview_mode = std::clamp(std::stoi(v), 0, (int)PREV_COUNT - 1);
             else if (k == "auto_stretch")   cfg.preview_mode = (v == "1" || v == "true") ? PREV_AUTO_STF : PREV_LINEAR;
             else if (k == "auto_wb")        cfg.auto_wb = (v == "1" || v == "true");
+            else if (k == "usb_bw")         cfg.usb_bw = std::stol(v);
+            else if (k == "usb_speed")      cfg.usb_speed = std::stol(v);
             else if (k == "wb_hw_r")        cfg.wb_r = std::stol(v);
             else if (k == "wb_hw_g")        cfg.wb_g = std::stol(v);
             else if (k == "wb_hw_b")        cfg.wb_b = std::stol(v);
@@ -635,6 +628,8 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "clip_color=" << cfg.clip_color << "\n"
             << "preview_mode=" << cfg.preview_mode << "\n"
             << "auto_wb=" << (cfg.auto_wb ? 1 : 0) << "\n"
+            << "usb_bw=" << cfg.usb_bw << "\n"
+            << "usb_speed=" << cfg.usb_speed << "\n"
             << "wb_hw_r=" << cfg.wb_r << "\n"
             << "wb_hw_g=" << cfg.wb_g << "\n"
             << "wb_hw_b=" << cfg.wb_b << "\n"
@@ -662,7 +657,7 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "meteor_cooldown_s=" << cfg.meteor_cooldown_s << "\n";
     }
     std::error_code ec;
-    fs::rename(tmp_path, cfg_path, ec);
+    platform::replace_file(tmp_path, cfg_path, ec);
     if (ec) {
         fs::remove(tmp_path, ec);
         return false;
@@ -723,9 +718,7 @@ static std::string fits_date(int64_t filetime_100ns, bool utc) {
     const auto tp = filetime_100ns_to_unix(filetime_100ns);
     const std::time_t tt = system_clock::to_time_t(floor<seconds>(tp));
     const int ms = (int)(duration_cast<milliseconds>(tp.time_since_epoch()).count() % 1000);
-    std::tm tm{};
-    if (utc) gmtime_r(&tt, &tm);
-    else localtime_r(&tt, &tm);
+    const std::tm tm = utc ? platform::utc_time(tt) : platform::local_time(tt);
     char date[32], out[48];
     std::strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &tm);
     std::snprintf(out, sizeof(out), "%s.%03d", date, ms);
@@ -867,10 +860,8 @@ public:
 
         const auto now = std::chrono::system_clock::now();
         const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-        std::tm tm_local{};
-        localtime_r(&tt, &tm_local);
         const int64_t utc = unix_to_filetime_100ns(now) + SER_EPOCH_SHIFT_100NS;
-        const int64_t local = utc + (int64_t)tm_local.tm_gmtoff * 10000000LL;
+        const int64_t local = utc + (int64_t)platform::utc_offset_seconds(tt) * 10000000LL;
         for (int i = 0; i < 8; ++i) {
             hdr[162 + i] = (char)(((uint64_t)local >> (i * 8)) & 0xFF);
             hdr[170 + i] = (char)(((uint64_t)utc >> (i * 8)) & 0xFF);
@@ -1083,6 +1074,8 @@ struct Shared {
     std::atomic<int>      last_err{0};
 
     std::atomic<bool> auto_wb{false};
+    std::atomic<long> usb_bw{0};
+    std::atomic<long> usb_speed{0};
     std::atomic<long> wb_r{0};              // hardware units
     std::atomic<long> wb_g{0};
     std::atomic<long> wb_b{0};
@@ -1159,7 +1152,7 @@ static bool ensure_dir_ready(const fs::path& dir_path, Shared& S) {
     }
     fs::create_directories(dir_path, ec);
     if (ec) {
-        std::fprintf(stderr, "mkdir failed for %s: %s\n", dir_path.c_str(), ec.message().c_str());
+        std::fprintf(stderr, "mkdir failed for %s: %s\n", dir_path.string().c_str(), ec.message().c_str());
         std::lock_guard<std::mutex> lk(S.cfg_m);
         S.status_msg = "mkdir err: " + ec.message().substr(0, 20);
         return false;
@@ -1244,18 +1237,17 @@ static void writer_loop(Shared& S) {
                 fs::path out_fz   = job.dir_path / (job.base_name + ".fit.fz");
                 if (write_fits_file(tmp_fits, job.data.data(), job.W, job.H,
                                     job.img_type, job.exp_us, job.gain, job.model_name, job.meta, job.ts_filetime_100ns)) {
-                    std::string cmd = "fpack -D \"" + tmp_fits.string() + "\" >/dev/null 2>&1";
-                    int rc = std::system(cmd.c_str());
+                    int rc = platform::run_fpack(tmp_fits);
                     std::error_code ec;
                     if (rc == 0 && fs::exists(tmp_fz, ec)) {
                         fs::remove(out_fz, ec);
-                        fs::rename(tmp_fz, out_fz, ec);
+                        platform::replace_file(tmp_fz, out_fz, ec);
                         ok = !ec;
                         if (ok) fpack_consecutive_fails = 0;
                     } else {
                         ++fpack_consecutive_fails;
                         std::fprintf(stderr, "fpack failed rc=%d (streak=%d) for %s\n",
-                                     rc, fpack_consecutive_fails, tmp_fits.c_str());
+                                     rc, fpack_consecutive_fails, tmp_fits.string().c_str());
                         fs::remove(tmp_fz, ec);
                         ok = fs::exists(tmp_fits, ec);
                         std::lock_guard<std::mutex> lk(S.cfg_m);
@@ -1291,6 +1283,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
     std::vector<uint8_t> buf(max_bytes);
 
     long cur_gain = -1, cur_offset = -1, cur_exp = -1;
+    long cur_usb_bw = -1, cur_usb_speed = -1;
     int  cur_type = -1;
     uint64_t cur_roi_ver = 0;
     uint64_t cur_wb_ver = 0;
@@ -1602,6 +1595,20 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             }
         }
 
+        // USB transfer settings. A rejected value is logged once per change.
+        const long bw = S.usb_bw.load();
+        if (dev.usb_bw_caps.ok && bw != cur_usb_bw) {
+            if (!cam->set_usb_bandwidth(bw)) std::fprintf(stderr, "Set USB bandwidth %ld failed\n", bw);
+            cur_usb_bw = bw;
+        }
+        const long spd = S.usb_speed.load();
+        if (dev.usb_speed_caps.ok && spd != cur_usb_speed) {
+            if (!cam->set_usb_speed(spd)) std::fprintf(stderr, "Set USB speed %ld failed\n", spd);
+            cur_usb_speed = spd;
+            meteor_warmup_left = 15;  // the speed mode may change pixel levels
+            meteor_triggered_edge = false;
+        }
+
         uint64_t wbv = S.wb_ver.load();
         if (wbv != cur_wb_ver) {
             if (dev.is_color && (dev.wb_r_caps.ok || dev.wb_g_caps.ok || dev.wb_b_caps.ok)) {
@@ -1637,7 +1644,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             std::error_code ec;
             fs::create_directories(dir_path, ec);
             if (ec) {
-                std::fprintf(stderr, "Failed to create dir %s: %s\n", dir_path.c_str(), ec.message().c_str());
+                std::fprintf(stderr, "Failed to create dir %s: %s\n", dir_path.string().c_str(), ec.message().c_str());
             }
 
             size_t cap = compute_queue_capacity((size_t)cur_w * cur_h * type_bytes_per_pixel(cur_type));
@@ -1660,7 +1667,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             rec_was_active = true;
 
             int fmt = S.rec_format.load();
-            if (fmt == REC_FIT_FZ && !has_fpack_tool()) {
+            if (fmt == REC_FIT_FZ && !platform::has_fpack_tool()) {
                 std::lock_guard<std::mutex> lk(S.cfg_m);
                 S.status_msg = "fpack not found (libcfitsio-bin)";
                 S.rec_active.store(false);
@@ -2567,6 +2574,7 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
         "  Clip / G R B   Highlight clipped px",
         "  L / S / A      Linear/Stretch/AutoSTF",
         "  Auto WB / RGB  Camera WB gains, Def",
+        "  USB / Spd      Bandwidth, speed mode",
         "",
         "ROI Controls (zoom & pan kept):",
         "  Right Drag     Select new ROI",
@@ -2580,7 +2588,11 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
         "  Up / Down      Gain (Shift: +-50)",
         "  Left / Right   Step exposure",
         "  RAW Hi / Lo    Bit depth",
+#ifdef _WIN32
+        "  FITS/SER/AVI   Output format",
+#else
         "  FITS/FZ/SER/AVI  Output format",
+#endif
         "  Loss / MJPG    AVI compression",
         "  Auto Meteor    Pre/post-roll auto-rec",
         "  DryRun         Detect only (no rec)",
@@ -2902,7 +2914,7 @@ int main() {
                  dev.serial_number.c_str(), MAX_W, MAX_H, init_pixel_um,
                  dev.is_color ? "COLOR" : "MONO",
                  dev.is_color ? bayer_pattern_str(dev.bayer) : "N/A",
-                 cfg_path.c_str(), cfg.loaded ? " (loaded)" : " (defaults)");
+                 cfg_path.string().c_str(), cfg.loaded ? " (loaded)" : " (defaults)");
 
     Shared S;
     S.frame.resize((size_t)MAX_W * MAX_H * 2);
@@ -2918,6 +2930,16 @@ int main() {
 
     S.gain.store(init_gain);
     S.offset.store(init_offset);
+
+    const bool usb_bw_ok = dev.usb_bw_caps.ok;
+    const bool usb_speed_ok = dev.usb_speed_caps.ok;
+    auto init_usb = [](long saved, const Caps& c) {
+        return c.ok ? clampl(saved >= 0 ? saved : c.def, c) : 0L;
+    };
+    const long init_usb_bw = init_usb(cfg.usb_bw, dev.usb_bw_caps);
+    const long init_usb_speed = init_usb(cfg.usb_speed, dev.usb_speed_caps);
+    S.usb_bw.store(init_usb_bw);
+    S.usb_speed.store(init_usb_speed);
     S.exposure_us.store(init_exp);
     S.want_type.store(init_type);
     auto init_wb = [](long saved, const Caps& c) {
@@ -2938,6 +2960,9 @@ int main() {
     S.active_roi = init_roi;
     S.roi_ver.store(1);
     S.rec_format.store(std::clamp(cfg.rec_format, (int)REC_FITS, (int)REC_AVI));
+#ifdef _WIN32
+    if (S.rec_format.load() == REC_FIT_FZ) S.rec_format.store(REC_FITS);
+#endif
 #ifdef FASTCATCH_MJPEG
     constexpr bool mjpeg_ok = true;
 #else
@@ -2977,6 +3002,7 @@ int main() {
     std::thread writer_thr(writer_loop, std::ref(S));
     std::thread cap(capture_loop, active_backend, std::cref(dev), std::ref(S));
 
+    SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         S.quit.store(true);
@@ -3103,6 +3129,20 @@ int main() {
 
     Slider sl_wb_r{ {0, 0, 215, 20}, (double)dev.wb_r_caps.min,
                     (double)std::max(dev.wb_r_caps.min + 1, dev.wb_r_caps.max), (double)init_wb_r, false, false };
+    Slider sl_usb_bw{ {0, 0, 100, 17}, (double)dev.usb_bw_caps.min,
+                      (double)std::max(dev.usb_bw_caps.min + 1, dev.usb_bw_caps.max), (double)init_usb_bw, false, false };
+    Slider sl_usb_speed{ {0, 0, 46, 17}, (double)dev.usb_speed_caps.min,
+                         (double)std::max(dev.usb_speed_caps.min + 1, dev.usb_speed_caps.max), (double)init_usb_speed, false, false };
+    auto apply_usb = [&]() {
+        if (usb_bw_ok) {
+            S.usb_bw.store(std::llround(sl_usb_bw.val));
+            sl_usb_bw.val = (double)S.usb_bw.load();
+        }
+        if (usb_speed_ok) {
+            S.usb_speed.store(std::llround(sl_usb_speed.val));
+            sl_usb_speed.val = (double)S.usb_speed.load();  // snap to whole steps
+        }
+    };
     Slider sl_wb_g{ {0, 0, 215, 20}, (double)dev.wb_g_caps.min,
                     (double)std::max(dev.wb_g_caps.min + 1, dev.wb_g_caps.max), (double)init_wb_g, false, false };
     Slider sl_wb_b{ {0, 0, 215, 20}, (double)dev.wb_b_caps.min,
@@ -3166,6 +3206,8 @@ int main() {
     auto save_current_config = [&]() {
         CameraConfig out_cfg;
         out_cfg.gain = S.gain.load();
+        out_cfg.usb_bw = usb_bw_ok ? S.usb_bw.load() : -1;
+        out_cfg.usb_speed = usb_speed_ok ? S.usb_speed.load() : -1;
         out_cfg.offset = S.offset.load();
         out_cfg.has_offset = offset_ok;
         out_cfg.exposure_us = S.exposure_us.load();
@@ -3282,7 +3324,7 @@ int main() {
         long rmin = range_min_us(r, dev.exp_caps);
         long rmax = range_max_us(r, dev.exp_caps);
         long step = std::max(1L, spec.unit_us);
-        long q = ((raw_us + step / 2) / step) * step;
+        long q = to_long_sat((((int64_t)raw_us + step / 2) / step) * step);
         return std::max(rmin, std::min(rmax, q));
     };
 
@@ -3482,17 +3524,26 @@ int main() {
         y += 21;
         sl_wb_r.track = { px + 22, y, 215, 17 }; y += 19;
         sl_wb_g.track = { px + 22, y, 215, 17 }; y += 19;
-        sl_wb_b.track = { px + 22, y, 215, 17 }; y += 23;
+        sl_wb_b.track = { px + 22, y, 215, 17 }; y += 21;
+        sl_usb_bw.track    = { px + 38,  y, 100, 17 };
+        sl_usb_speed.track = { px + 228, y, 46, 17 }; y += 23;
 
         int box_x = px;
         int box_w = 296;
         int box_top = y;
         int iy = box_top + 38;
 
+#ifdef _WIN32  // no FIT.FZ on Windows
+        btn_fits = { box_x + 10,  iy, 89, 22 };
+        btn_fz   = { 0, 0, 0, 0 };
+        btn_ser  = { box_x + 103, iy, 89, 22 };
+        btn_avi  = { box_x + 196, iy, 90, 22 };
+#else
         btn_fits = { box_x + 10,  iy, 66, 22 };
         btn_fz   = { box_x + 80,  iy, 66, 22 };
         btn_ser  = { box_x + 150, iy, 66, 22 };
         btn_avi  = { box_x + 220, iy, 66, 22 };
+#endif
         iy += 26;
         btn_avi_raw = { box_x + 10,  iy, 89, 20 };
         btn_avi_min = { box_x + 103, iy, 89, 20 };
@@ -3819,6 +3870,14 @@ int main() {
                         sl_wb_b.dragging = true;
                         sl_wb_b.set_from_mouse_x(mx);
                         apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
+                    } else if (usb_bw_ok && point_in(mx, my, sl_usb_bw.track)) {
+                        sl_usb_bw.dragging = true;
+                        sl_usb_bw.set_from_mouse_x(mx);
+                        apply_usb();
+                    } else if (usb_speed_ok && point_in(mx, my, sl_usb_speed.track)) {
+                        sl_usb_speed.dragging = true;
+                        sl_usb_speed.set_from_mouse_x(mx);
+                        apply_usb();
                     } else if (point_in(mx, my, btn_hi)) {
                         S.want_type.store(dev.high_raw_type);
                     } else if (point_in(mx, my, btn_lo)) {
@@ -3942,6 +4001,7 @@ int main() {
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     sl_exp.dragging = false; sl_gain.dragging = false; panning = false;
                     sl_wb_r.dragging = false; sl_wb_g.dragging = false; sl_wb_b.dragging = false;
+                    sl_usb_bw.dragging = false; sl_usb_speed.dragging = false;
                     sl_m_preroll.dragging = false; sl_m_postroll.dragging = false;
                     sl_m_sigma.dragging = false; sl_m_cells.dragging = false;
                     if (shifting_roi) {
@@ -3977,6 +4037,10 @@ int main() {
                 } else if (sl_gain.dragging) {
                     sl_gain.set_from_mouse_x(mx);
                     apply_gain((long)std::llround(sl_gain.val));
+                } else if (sl_usb_bw.dragging || sl_usb_speed.dragging) {
+                    if (sl_usb_bw.dragging) sl_usb_bw.set_from_mouse_x(mx);
+                    if (sl_usb_speed.dragging) sl_usb_speed.set_from_mouse_x(mx);
+                    apply_usb();
                 } else if ((sl_wb_r.dragging && wb_r_ok) ||
                            (sl_wb_g.dragging && wb_g_ok) ||
                            (sl_wb_b.dragging && wb_b_ok)) {
@@ -4055,7 +4119,7 @@ int main() {
                             break;
                         case SDLK_UP:    apply_gain(S.gain.load() + (shift ? 50 : 5)); break;
                         case SDLK_DOWN:  apply_gain(S.gain.load() - (shift ? 50 : 5)); break;
-                        case SDLK_RIGHT: apply_exposure(S.exposure_us.load() + EXP_RANGES[(int)cur_exp_range].unit_us, false); break;
+                        case SDLK_RIGHT: apply_exposure(to_long_sat((int64_t)S.exposure_us.load() + EXP_RANGES[(int)cur_exp_range].unit_us), false); break;
                         case SDLK_LEFT:  apply_exposure(S.exposure_us.load() - EXP_RANGES[(int)cur_exp_range].unit_us, false); break;
                         case SDLK_r:     pan_x = 0.0; pan_y = 0.0; break;
                         default: break;
@@ -4356,9 +4420,26 @@ int main() {
         draw_text(ren, sl_wb_b.track.x + sl_wb_b.track.w + 6, sl_wb_b.track.y + 1, wb_lbl,
                   wb_b_ok ? SDL_Color{220, 225, 230, 255} : SDL_Color{105, 114, 126, 255});
 
+        {
+            const SDL_Color on{220, 225, 230, 255}, off{105, 114, 126, 255}, grey{60, 66, 74, 255};
+            char lbl[16];
+            draw_text(ren, px, sl_usb_bw.track.y + 1, "USB", usb_bw_ok ? on : off);
+            sl_usb_bw.draw(ren, usb_bw_ok ? SDL_Color{65, 145, 235, 255} : grey, usb_bw_ok);
+            std::snprintf(lbl, sizeof(lbl), usb_bw_ok ? "%.0f" : "n/a", sl_usb_bw.val);
+            draw_text(ren, sl_usb_bw.track.x + sl_usb_bw.track.w + 8, sl_usb_bw.track.y + 1, lbl,
+                      usb_bw_ok ? on : off);
+            draw_text(ren, px + 188, sl_usb_speed.track.y + 1, "Spd", usb_speed_ok ? on : off);
+            sl_usb_speed.draw(ren, usb_speed_ok ? SDL_Color{65, 145, 235, 255} : grey, usb_speed_ok);
+            std::snprintf(lbl, sizeof(lbl), usb_speed_ok ? "%.0f" : "-", sl_usb_speed.val);
+            draw_text(ren, sl_usb_speed.track.x + sl_usb_speed.track.w + 9, sl_usb_speed.track.y + 1, lbl,
+                      usb_speed_ok ? on : off);
+        }
+
         int fmt_now = S.rec_format.load();
         draw_button(ren, btn_fits, "FITS",   fmt_now == REC_FITS);
+#ifndef _WIN32
         draw_button(ren, btn_fz,   "FIT.FZ", fmt_now == REC_FIT_FZ);
+#endif
         draw_button(ren, btn_ser,  "SER",    fmt_now == REC_SER);
 
         draw_button(ren, btn_avi,  "AVI",    fmt_now == REC_AVI);

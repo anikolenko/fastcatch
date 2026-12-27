@@ -193,6 +193,18 @@ public:
         return ec == ASI_SUCCESS;
     }
 
+    bool set_usb_bandwidth(long value) override {
+        const Caps& c = dev_info_.usb_bw_caps;
+        if (!opened_ || !c.ok) return false;
+        return ASISetControlValue(cam_id_, ASI_BANDWIDTHOVERLOAD, std::clamp(value, c.min, c.max), ASI_FALSE) == ASI_SUCCESS;
+    }
+
+    bool set_usb_speed(long value) override {
+        const Caps& c = dev_info_.usb_speed_caps;
+        if (!opened_ || !c.ok) return false;
+        return ASISetControlValue(cam_id_, ASI_HIGH_SPEED_MODE, std::clamp(value, c.min, c.max), ASI_FALSE) == ASI_SUCCESS;
+    }
+
     bool set_offset(long offset, int& err_code) override {
         if (!opened_ || !dev_info_.offset_caps.ok) {
             err_code = -1;
@@ -266,6 +278,8 @@ private:
                 case ASI_EXPOSURE: dev_info_.exp_caps = c; break;
                 case ASI_GAIN:     dev_info_.gain_caps = c; break;
                 case ASI_OFFSET:   dev_info_.offset_caps = c; break;
+                case ASI_BANDWIDTHOVERLOAD: dev_info_.usb_bw_caps = c; break;
+                case ASI_HIGH_SPEED_MODE:   dev_info_.usb_speed_caps = c; break;
                 case ASI_WB_R:     dev_info_.wb_r_caps = c; break;
                 case ASI_WB_B:     dev_info_.wb_b_caps = c; break;
                 default: break;

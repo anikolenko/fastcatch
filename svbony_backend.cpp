@@ -198,6 +198,12 @@ public:
         return ec == SVB_SUCCESS;
     }
 
+    bool set_usb_speed(long value) override {
+        const Caps& c = dev_info_.usb_speed_caps;
+        if (!opened_ || !c.ok) return false;
+        return SVBSetControlValue(cam_id_, SVB_FRAME_SPEED_MODE, std::clamp(value, c.min, c.max), SVB_FALSE) == SVB_SUCCESS;
+    }
+
     bool set_offset(long offset, int& err_code) override {
         if (!opened_ || !dev_info_.offset_caps.ok) {
             err_code = -1;
@@ -273,6 +279,7 @@ private:
                 case SVB_EXPOSURE:    dev_info_.exp_caps = c; break;
                 case SVB_GAIN:        dev_info_.gain_caps = c; break;
                 case SVB_BLACK_LEVEL: dev_info_.offset_caps = c; break;
+                case SVB_FRAME_SPEED_MODE: dev_info_.usb_speed_caps = c; break;
                 case SVB_WB_R:        dev_info_.wb_r_caps = c; break;
                 case SVB_WB_G:        dev_info_.wb_g_caps = c; break;
                 case SVB_WB_B:        dev_info_.wb_b_caps = c; break;

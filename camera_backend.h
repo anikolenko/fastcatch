@@ -61,6 +61,8 @@ struct CameraDeviceInfo {
     Caps exp_caps{};
     Caps gain_caps{};
     Caps offset_caps{};
+    Caps usb_bw_caps{};     // USB bandwidth, percent (ZWO only)
+    Caps usb_speed_caps{};  // transfer speed mode
     Caps wb_r_caps{};
     Caps wb_g_caps{};
     Caps wb_b_caps{};
@@ -76,6 +78,8 @@ public:
     virtual void stop_capture() = 0;
     virtual bool set_exposure(long exp_us, int& err_code) = 0;
     virtual bool set_gain(long gain, int& err_code) = 0;
+    virtual bool set_usb_bandwidth(long) { return false; }
+    virtual bool set_usb_speed(long) { return false; }
     virtual bool set_offset(long offset, int& err_code) {
         (void)offset;
         err_code = -1;

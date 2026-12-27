@@ -1,8 +1,8 @@
 # FastCatch
 
-Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux (C++17, SDL2), with automatic meteor detection. Target system: Ubuntu 22.04 x86_64.
+Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux and Windows (C++17, SDL2), with automatic meteor detection. Target systems: Ubuntu 22.04 x86_64 and Windows 10/11 x64.
 
-Version: **2026.12.18**
+Version: **2026.12.21**
 
 ![FastCatch main window](docs/screenshot.png)
 
@@ -12,7 +12,7 @@ Version: **2026.12.18**
 - RAW high/low bit depth (normally RAW16 / RAW8), exposure, gain, offset (black level).
 - White balance using the **camera's hardware gains**, with manual sliders and a software Auto WB.
 - Preview: `L` linear, `S` stretch, `A` AutoSTF; clipping highlight; crosshair; zoom, pan, ROI.
-- Recording to FITS, FIT.FZ (via `fpack`), SER or AVI through an asynchronous writer queue.
+- Recording to FITS, FIT.FZ (Linux only, via `fpack`), SER or AVI through an asynchronous writer queue.
 - Meteor detection with pre-roll / post-roll auto recording.
 
 ## Requirements and build
@@ -45,6 +45,28 @@ Both camera SDKs are built in by default. A disabled SDK needs neither its heade
 
 Paths can be overridden: `make SVB_LIB=... ZWO_LIB=... USB_LIB=...`. The build uses `-march=native`, so the binary may not run on an older CPU.
 
+## Windows 10/11
+
+1. Install [MSYS2](https://www.msys2.org), open the **MSYS2 UCRT64** shell and run:
+
+   ```bash
+   pacman -S --needed make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-SDL2 \
+             mingw-w64-ucrt-x86_64-libjpeg-turbo
+   ```
+
+2. Put the vendors' Windows SDKs into the project: `ASI_SDK/include`, `ASI_SDK/lib/x64` (`.lib`, `.dll`) and `SVBCameraSDK/include`, `SVBCameraSDK/lib/win64` (`.lib`, `.dll`). Other paths: `make -f Makefile.win ZWO_LIB=... ZWO_DLL=...`.
+3. Install the camera drivers from the vendors.
+4. Build:
+
+   ```bash
+   make -f Makefile.win          # options: SVB=0, ZWO=0, MJPEG=0
+   make -f Makefile.win dist     # dist/ with the program and all DLLs
+   ```
+
+5. Run `dist/FastCatch.exe`. A console window stays open for camera selection and messages.
+
+FIT.FZ is not available on Windows. If the program reports that it failed to load SDL3, put `SDL2.dll` from an official [SDL 2.x release](https://github.com/libsdl-org/SDL/releases) (`win32-x64` zip) into the project folder and run `make -f Makefile.win dist` again. Exposures are limited to about 35 minutes by the 32-bit SDK interface.
+
 ## Controls
 
 | Action | Control |
@@ -67,6 +89,13 @@ The window title shows: camera model, current resolution, zoom, FPS (camera / sc
 ## Moving the ROI
 
 `Ctrl` + left drag switches the camera to full frame, so the whole sensor is visible live while the ROI outline is dragged. Releasing returns to ROI capture at the new position. While the camera restarts, the last full frame is shown (or the matching part of it). Moving the ROI stops a recording.
+
+## USB speed
+
+- **USB** (ZWO only): share of the USB bandwidth the camera may use. Higher values give more FPS at short exposures; if frames get dropped (`Skip`) or the image breaks up, lower it.
+- **Spd**: ZWO High Speed Mode (0/1; faster readout at reduced ADC depth, relevant mainly for RAW8). Svbony frame speed mode (0 low, 1 medium, 2 high).
+
+Saved as `usb_bw` and `usb_speed`.
 
 ## White balance
 
@@ -139,6 +168,8 @@ WB is stored as `auto_wb`, `wb_hw_r`, `wb_hw_g`, `wb_hw_b`.
 | `meteor_worker.h` | Detector thread |
 | `meteor_pre_roll.h` | Pre-roll ring buffer |
 | `avi_writer.h` | AVI writer |
+| `platform.*` | Linux / Windows differences |
+| `Makefile.win`, `fastcatch.rc`, `fastcatch.manifest` | Windows build |
 | `font10x16.h` | Bitmap font |
 | `docs/` | Screenshot |
 | `LICENSE` | MIT License |
