@@ -56,16 +56,17 @@ Paths can be overridden: `make SVB_LIB=... ZWO_LIB=... USB_LIB=...`. The build u
 
 2. Put the vendors' Windows SDKs into the project: `ASI_SDK/include`, `ASI_SDK/lib/x64` (`.lib`, `.dll`) and `SVBCameraSDK/include`, `SVBCameraSDK/lib/win64` (`.lib`, `.dll`). Other paths: `make -f Makefile.win ZWO_LIB=... ZWO_DLL=...`.
 3. Install the camera drivers from the vendors.
-4. Build:
+4. Put the official `SDL2.dll` into the project folder, next to `Makefile.win`. Take it from the `SDL2-2.x.x-win32-x64.zip` of an [SDL 2.x release](https://github.com/libsdl-org/SDL/releases) (not 3.x). `make dist` copies it into `dist/` instead of the MSYS2 version, which is a wrapper that needs `SDL3.dll` and may fail with *Failed loading SDL3 library*.
+5. Build:
 
    ```bash
    make -f Makefile.win          # options: SVB=0, ZWO=0, MJPEG=0
    make -f Makefile.win dist     # dist/ with the program and all DLLs
    ```
 
-5. Run `dist/FastCatch.exe`. A console window stays open for camera selection and messages.
+6. Run `dist/FastCatch.exe`. A console window stays open for camera selection and messages.
 
-FIT.FZ is not available on Windows. If the program reports that it failed to load SDL3, put `SDL2.dll` from an official [SDL 2.x release](https://github.com/libsdl-org/SDL/releases) (`win32-x64` zip) into the project folder and run `make -f Makefile.win dist` again. Exposures are limited to about 35 minutes by the 32-bit SDK interface.
+FIT.FZ is not available on Windows. Exposures are limited to about 35 minutes by the 32-bit SDK interface.
 
 ## Controls
 
