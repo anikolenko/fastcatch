@@ -14,13 +14,13 @@ SVB       ?= 1
 ZWO       ?= 1
 MJPEG     ?= 1
 
-# SDK locations. The library may be the vendor's .lib or the .dll itself.
+# Only the SDK headers are needed to build. The camera DLLs are delay-loaded
+# at run time, so FastCatch.exe also starts when one of them is missing.
 SVB_INC   ?= ./SVBCameraSDK/include
-SVB_LIB   ?= ./SVBCameraSDK/lib/win64/SVBCameraSDK.lib
 SVB_DLL   ?= ./SVBCameraSDK/lib/win64/SVBCameraSDK.dll
 ZWO_INC   ?= ./ASI_SDK/include
-ZWO_LIB   ?= ./ASI_SDK/lib/x64/ASICamera2.lib
 ZWO_DLL   ?= ./ASI_SDK/lib/x64/ASICamera2.dll
+DLLTOOL   ?= dlltool
 
 SRCS      = fastcatch.cpp meteor_detector.cpp platform.cpp
 LIBS      =
@@ -29,7 +29,7 @@ DLLS      =
 ifeq ($(SVB),1)
 SRCS     += svbony_backend.cpp
 INCLUDES += -I$(SVB_INC)
-LIBS     += $(SVB_LIB)
+LIBS     += libSVBCameraSDK_delay.a
 DLLS     += $(SVB_DLL)
 else
 DEFINES  += -DFASTCATCH_NO_SVB
@@ -38,7 +38,7 @@ endif
 ifeq ($(ZWO),1)
 SRCS     += zwo_backend.cpp
 INCLUDES += -I$(ZWO_INC)
-LIBS     += $(ZWO_LIB)
+LIBS     += libASICamera2_delay.a
 DLLS     += $(ZWO_DLL)
 else
 DEFINES  += -DFASTCATCH_NO_ZWO
@@ -58,8 +58,11 @@ TARGET     = FastCatch.exe
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
+$(TARGET): $(OBJS) $(filter %_delay.a,$(LIBS))
 	$(CXX) $(OBJS) $(LIBS) $(SDL_LIBS) -o $@ $(LDFLAGS)
+
+lib%_delay.a: %.def
+	$(DLLTOOL) -d $< -y $@
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(DEFINES) $(DEPFLAGS) -c $< -o $@
@@ -70,7 +73,7 @@ fastcatch_res.o: fastcatch.rc fastcatch.manifest
 # Run from the UCRT64 shell: copies the MSYS2 runtime DLLs next to the program.
 dist: $(TARGET)
 	mkdir -p dist
-	cp $(TARGET) $(DLLS) dist/
+	cp $(TARGET) $(wildcard $(DLLS)) dist/
 	ldd $(TARGET) | awk '/\/(ucrt64|mingw64)\// {print $$3}' | xargs -I{} cp {} dist/
 	# MSYS2's SDL2 (sdl2-compat) loads SDL3.dll at run time, so ldd does not list it.
 	if [ -f /ucrt64/bin/SDL3.dll ]; then cp /ucrt64/bin/SDL3.dll dist/; fi
@@ -78,7 +81,7 @@ dist: $(TARGET)
 	if [ -f SDL2.dll ]; then cp SDL2.dll dist/ && rm -f dist/SDL3.dll; fi
 
 clean:
-	rm -f *.o *.d $(TARGET)
+	rm -f *.o *.d *_delay.a $(TARGET)
 	rm -rf dist
 
 -include $(SRCS:.cpp=.d)

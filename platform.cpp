@@ -62,6 +62,15 @@ long utc_offset_seconds(std::time_t t) {
 #endif
 }
 
+bool camera_library_available(const char* dll_name) {
+#ifdef _WIN32
+    return LoadLibraryA(dll_name) != nullptr;  // stays loaded
+#else
+    (void)dll_name;
+    return true;
+#endif
+}
+
 bool has_fpack_tool() {
 #ifdef _WIN32
     return std::system("where fpack >nul 2>&1") == 0;

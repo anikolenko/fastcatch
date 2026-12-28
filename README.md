@@ -2,7 +2,7 @@
 
 Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux and Windows (C++17, SDL2), with automatic meteor detection. Target systems: Ubuntu 22.04 x86_64 and Windows 10/11 x64.
 
-Version: **2026.12.21**
+Version: **2026.12.23**
 
 ![FastCatch main window](docs/screenshot.png)
 
@@ -54,7 +54,7 @@ Paths can be overridden: `make SVB_LIB=... ZWO_LIB=... USB_LIB=...`. The build u
              mingw-w64-ucrt-x86_64-libjpeg-turbo
    ```
 
-2. Put the vendors' Windows SDKs into the project: `ASI_SDK/include`, `ASI_SDK/lib/x64` (`.lib`, `.dll`) and `SVBCameraSDK/include`, `SVBCameraSDK/lib/win64` (`.lib`, `.dll`). Other paths: `make -f Makefile.win ZWO_LIB=... ZWO_DLL=...`.
+2. Put the headers of the vendors' Windows SDKs into the project: `ASI_SDK/include` and `SVBCameraSDK/include`. To have `make dist` copy the camera DLLs, put them into `ASI_SDK/lib/x64` and `SVBCameraSDK/lib/win64`. No `.lib` files are needed.
 3. Install the camera drivers from the vendors.
 4. Put the official `SDL2.dll` into the project folder, next to `Makefile.win`. Take it from the `SDL2-2.x.x-win32-x64.zip` of an [SDL 2.x release](https://github.com/libsdl-org/SDL/releases) (not 3.x). `make dist` copies it into `dist/` instead of the MSYS2 version, which is a wrapper that needs `SDL3.dll` and may fail with *Failed loading SDL3 library*.
 5. Build:
@@ -67,6 +67,8 @@ Paths can be overridden: `make SVB_LIB=... ZWO_LIB=... USB_LIB=...`. The build u
 6. Run `dist/FastCatch.exe`. A console window stays open for camera selection and messages.
 
 FIT.FZ is not available on Windows. Exposures are limited to about 35 minutes by the 32-bit SDK interface.
+
+On Windows `ASICamera2.dll` and `SVBCameraSDK.dll` are optional at run time: copy next to `FastCatch.exe` the one for your camera (or both).
 
 ## Controls
 
@@ -170,7 +172,7 @@ WB is stored as `auto_wb`, `wb_hw_r`, `wb_hw_g`, `wb_hw_b`.
 | `meteor_pre_roll.h` | Pre-roll ring buffer |
 | `avi_writer.h` | AVI writer |
 | `platform.*` | Linux / Windows differences |
-| `Makefile.win`, `fastcatch.rc`, `fastcatch.manifest` | Windows build |
+| `Makefile.win`, `*.def`, `fastcatch.rc`, `fastcatch.manifest` | Windows build |
 | `font10x16.h` | Bitmap font |
 | `docs/` | Screenshot |
 | `LICENSE` | MIT License |

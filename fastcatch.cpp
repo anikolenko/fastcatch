@@ -12,7 +12,7 @@
 //       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.21"
+#define FASTCATCH_VERSION "2026.12.23"
 
 #include <limits>
 #define SDL_MAIN_HANDLED  // plain main() on Windows too
@@ -166,13 +166,20 @@ static SDL_Texture* create_scaled_text_texture(SDL_Renderer* ren, const char* s,
     return scaled;
 }
 
+// Top of a text line that puts capitals and digits in the middle of a box.
+// In the 16 px font cell they occupy rows 1..10 (descenders reach row 12).
+static int centered_text_y(const SDL_Rect& box) {
+    constexpr int CAP_TOP = 1, CAP_HEIGHT = 10;
+    return box.y + (box.h - CAP_HEIGHT) / 2 - CAP_TOP;
+}
+
 static void draw_cached_text_rect(SDL_Renderer* ren, SDL_Texture* tex, const SDL_Rect& box, SDL_Color col) {
     if (!ren || !tex) return;
     int tw = 0, th = 0;
     SDL_QueryTexture(tex, nullptr, nullptr, &tw, &th);
     SDL_Rect dst{
         box.x + (box.w - tw) / 2,
-        box.y + (box.h - th) / 2,
+        centered_text_y(box),
         tw,
         th
     };
@@ -2671,7 +2678,7 @@ struct TextBox {
             SDL_RenderFillRect(ren, &rect);
             SDL_SetRenderDrawColor(ren, 48, 54, 62, 255);
             SDL_RenderDrawRect(ren, &rect);
-            int ty = rect.y + std::max(1, (rect.h - FONT10X16_H) / 2);
+            int ty = centered_text_y(rect);
             draw_text(ren, rect.x + 5, ty, "n/a", {105, 114, 126, 255}, 1);
             return;
         }
@@ -2681,7 +2688,7 @@ struct TextBox {
         SDL_RenderDrawRect(ren, &rect);
         int max_chars = std::max(1, (rect.w - 10) / (FONT10X16_W + 1));
         std::string shown = (int)text.size() > max_chars ? text.substr(text.size() - max_chars) : text;
-        int ty = rect.y + std::max(1, (rect.h - FONT10X16_H) / 2);
+        int ty = centered_text_y(rect);
         draw_text(ren, rect.x + 5, ty, shown.c_str(), {240, 244, 248, 255}, 1);
     }
 };
@@ -2758,9 +2765,8 @@ static void draw_button(SDL_Renderer* ren, const SDL_Rect& r, const char* label,
         draw_cached_text_rect(ren, cached_label_tex, r, fg);
     } else {
         int text_w = measure_text_width(label, 1);
-        int text_h = FONT10X16_H;
         int tx = r.x + (r.w - text_w) / 2;
-        int ty = r.y + (r.h - text_h) / 2;
+        int ty = centered_text_y(r);
         draw_text(ren, tx, ty, label, fg, 1);
     }
 }
@@ -2843,10 +2849,18 @@ int main() {
     // Camera SDKs selected at build time (Makefile: SVB=0 / ZWO=0).
     std::vector<std::unique_ptr<ICameraBackend>> backends;
 #ifndef FASTCATCH_NO_SVB
-    backends.push_back(create_svbony_backend());
+    if (platform::camera_library_available("SVBCameraSDK.dll")) {
+        backends.push_back(create_svbony_backend());
+    } else {
+        std::fprintf(stderr, "SVBCameraSDK.dll could not be loaded: these cameras are disabled.\n");
+    }
 #endif
 #ifndef FASTCATCH_NO_ZWO
-    backends.push_back(create_zwo_backend());
+    if (platform::camera_library_available("ASICamera2.dll")) {
+        backends.push_back(create_zwo_backend());
+    } else {
+        std::fprintf(stderr, "ASICamera2.dll could not be loaded: these cameras are disabled.\n");
+    }
 #endif
 
     std::vector<CameraEntry> entries;
@@ -3621,7 +3635,6 @@ int main() {
         auto shift_rect = [&](SDL_Rect r) { r.x += ox; return r; };
 
         draw_text(ren, prev_label_x + ox, prev_label_y, "Preview type", {190, 205, 220, 255});
-        draw_text(ren, 12, btn_exp_range[0].y - 17, "Exposure (range):");
         draw_text(ren, 12, sl_gain.track.y - 17, "Gain:");
         draw_text(ren, offset_label_x + ox, offset_label_y, "offset",
                   offset_ok ? SDL_Color{205, 215, 225, 255} : SDL_Color{105, 114, 126, 255});
