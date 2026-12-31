@@ -3,6 +3,7 @@
 #   make -f Makefile.win dist       (folder with the program and its DLLs)
 
 CXX       ?= g++
+CC         = gcc
 WINDRES   ?= windres
 SDL2_CONFIG ?= sdl2-config
 CXXFLAGS  = -O3 -march=native -ffast-math -std=c++17 -Wall -Wextra
@@ -12,6 +13,8 @@ DEPFLAGS  = -MMD -MP
 
 SVB       ?= 1
 ZWO       ?= 1
+# FLI cameras, off by default: make -f Makefile.win FLI=1
+FLI       ?= 0
 MJPEG     ?= 1
 
 # Only the SDK headers are needed to build. The camera DLLs are delay-loaded
@@ -44,6 +47,24 @@ else
 DEFINES  += -DFASTCATCH_NO_ZWO
 endif
 
+# libfli is built from source (needs FLI's Windows USB driver at run time).
+FLI_DIR   ?= ./libfli
+ifeq ($(FLI),1)
+SRCS     += fli_backend.cpp
+# LIBFLIAPI=long: link statically instead of importing from libfli.dll.
+FLI_DEFS  = -DWIN32 -DLIBFLIAPI=long
+DEFINES  += -DFASTCATCH_FLI $(FLI_DEFS)
+INCLUDES += -I$(FLI_DIR)
+FLI_C     = libfli.c libfli-camera.c libfli-camera-parport.c libfli-camera-usb.c \
+            libfli-filter-focuser.c libfli-mem.c libfli-raw.c windows/libfli-debug.c \
+            windows/libfli-serial.c windows/libfli-usb.c windows/libfli-windows.c \
+            windows/libfli-windows-parport.c
+FLI_OBJS  = $(addprefix fli_obj/,$(FLI_C:.c=.o)) fli_obj/win_parport_stubs.o
+# libfli is old C: GCC 14+ rejects parts of it unless told to be lenient.
+FLI_CFLAGS = -O2 -w -std=gnu11 -fpermissive $(FLI_DEFS) -Ifli_compat -I$(FLI_DIR) -I$(FLI_DIR)/windows
+LIBS     += -lsetupapi -lws2_32
+endif
+
 ifeq ($(MJPEG),1)
 DEFINES  += -DFASTCATCH_MJPEG
 LIBS     += -ljpeg
@@ -58,11 +79,19 @@ TARGET     = FastCatch.exe
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS) $(filter %_delay.a,$(LIBS))
-	$(CXX) $(OBJS) $(LIBS) $(SDL_LIBS) -o $@ $(LDFLAGS)
+$(TARGET): $(OBJS) $(FLI_OBJS) $(filter %_delay.a,$(LIBS))
+	$(CXX) $(OBJS) $(FLI_OBJS) $(LIBS) $(SDL_LIBS) -o $@ $(LDFLAGS)
 
 lib%_delay.a: %.def
 	$(DLLTOOL) -d $< -y $@
+
+fli_obj/%.o: $(FLI_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FLI_CFLAGS) -c $< -o $@
+
+fli_obj/win_parport_stubs.o: fli_compat/win_parport_stubs.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -c $< -o $@
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(DEFINES) $(DEPFLAGS) -c $< -o $@
@@ -82,7 +111,7 @@ dist: $(TARGET)
 
 clean:
 	rm -f *.o *.d *_delay.a $(TARGET)
-	rm -rf dist
+	rm -rf dist fli_obj
 
 -include $(SRCS:.cpp=.d)
 .PHONY: all dist clean

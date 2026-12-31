@@ -12,7 +12,7 @@
 //       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.23"
+#define FASTCATCH_VERSION "2026.12.27"
 
 #include <limits>
 #define SDL_MAIN_HANDLED  // plain main() on Windows too
@@ -23,6 +23,9 @@
 #endif
 #ifndef FASTCATCH_NO_ZWO
 #include "zwo_backend.h"
+#endif
+#ifdef FASTCATCH_FLI
+#include "fli_backend.h"
 #endif
 #include "font10x16.h"
 #include "meteor_detector.h"
@@ -517,6 +520,7 @@ struct CameraConfig {
     int clip_color = CLIP_GREEN;
     int preview_mode = PREV_LINEAR;
     bool auto_wb = false;
+    long cool_target = -1000;  // deg C, -1000 = not set yet
     long usb_bw = -1;     // -1 = camera default
     long usb_speed = -1;
     long wb_r = -1;   // hardware units, -1 = camera default
@@ -578,6 +582,7 @@ static CameraConfig load_camera_config(const fs::path& cfg_path) {
             else if (k == "preview_mode")   cfg.preview_mode = std::clamp(std::stoi(v), 0, (int)PREV_COUNT - 1);
             else if (k == "auto_stretch")   cfg.preview_mode = (v == "1" || v == "true") ? PREV_AUTO_STF : PREV_LINEAR;
             else if (k == "auto_wb")        cfg.auto_wb = (v == "1" || v == "true");
+            else if (k == "cool_target")    cfg.cool_target = std::stol(v);
             else if (k == "usb_bw")         cfg.usb_bw = std::stol(v);
             else if (k == "usb_speed")      cfg.usb_speed = std::stol(v);
             else if (k == "wb_hw_r")        cfg.wb_r = std::stol(v);
@@ -635,6 +640,7 @@ static bool save_camera_config(const fs::path& cfg_path, const CameraConfig& cfg
             << "clip_color=" << cfg.clip_color << "\n"
             << "preview_mode=" << cfg.preview_mode << "\n"
             << "auto_wb=" << (cfg.auto_wb ? 1 : 0) << "\n"
+            << "cool_target=" << cfg.cool_target << "\n"
             << "usb_bw=" << cfg.usb_bw << "\n"
             << "usb_speed=" << cfg.usb_speed << "\n"
             << "wb_hw_r=" << cfg.wb_r << "\n"
@@ -681,6 +687,9 @@ struct FitsMeta {
     double pixel_size_um = 0.0;
     bool is_color = false;
     CameraBayerPattern bayer = CAM_BAYER_RG;
+    bool has_set_temp = false;
+    bool has_gain = false;
+    long set_temp = 0;
     bool has_offset = false, has_temp = false, has_wb_r = false, has_wb_b = false;
     long offset = 0, wb_r = 0, wb_b = 0;
     double temp_c = 0.0;
@@ -755,7 +764,7 @@ static bool write_fits_file(const fs::path& path, const uint8_t* raw, int W, int
         fits_write_card(hdr, "DATE-LOC", fits_date(start, false), true, "local, exposure start");
     }
     fits_write_card(hdr, "EXPTIME", std::to_string(exposure_us / 1e6), false, "exposure in seconds");
-    fits_write_card(hdr, "GAIN", std::to_string(gain), false, "camera gain");
+    if (meta.has_gain) fits_write_card(hdr, "GAIN", std::to_string(gain), false, "camera gain");
     if (meta.focal_mm > 0.0) {
         char fbuf[32];
         std::snprintf(fbuf, sizeof(fbuf), "%.3f", meta.focal_mm);
@@ -778,6 +787,9 @@ static bool write_fits_file(const fs::path& path, const uint8_t* raw, int W, int
         std::snprintf(tbuf, sizeof(tbuf), "%.1f", meta.temp_c);
         fits_write_card(hdr, "CCD-TEMP", tbuf, false, "sensor temperature, C");
     }
+    if (meta.has_set_temp) {
+        fits_write_card(hdr, "SET-TEMP", std::to_string(meta.set_temp), false, "cooler target, C");
+    }
     fits_write_card(hdr, "XBINNING", "1", false, "binning X");
     fits_write_card(hdr, "YBINNING", "1", false, "binning Y");
     fits_write_card(hdr, "XORGSUBF", std::to_string(meta.roi_x), false, "ROI origin X on sensor");
@@ -789,7 +801,7 @@ static bool write_fits_file(const fs::path& path, const uint8_t* raw, int W, int
         fits_write_card(hdr, "WB_B", std::to_string(meta.wb_b), false, "camera WB blue, SDK units");
     }
     fits_write_card(hdr, "SWCREATE", "FastCatch " FASTCATCH_VERSION, true, "software");
-    fits_write_card(hdr, "INSTRUME", camera_name.substr(0, 18), true, "camera model");
+    fits_write_card(hdr, "INSTRUME", camera_name.substr(0, 68), true, "camera model");
     fits_write_card(hdr, "END", "", false, "");
 
     while (hdr.size() % 2880 != 0) {
@@ -1081,6 +1093,12 @@ struct Shared {
     std::atomic<int>      last_err{0};
 
     std::atomic<bool> auto_wb{false};
+    std::atomic<bool> cooler_on{false};     // always off at start
+    std::atomic<bool> dew_on{false};
+    std::atomic<long> target_temp{0};
+    std::atomic<double> sensor_temp{0.0};
+    std::atomic<bool> sensor_temp_ok{false};
+    std::atomic<long> cooler_power{-1};     // percent, -1 = unknown
     std::atomic<long> usb_bw{0};
     std::atomic<long> usb_speed{0};
     std::atomic<long> wb_r{0};              // hardware units
@@ -1291,6 +1309,8 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
 
     long cur_gain = -1, cur_offset = -1, cur_exp = -1;
     long cur_usb_bw = -1, cur_usb_speed = -1;
+    int cur_cooler = -1, cur_dew = -1;  // -1: not yet sent to the camera
+    long cur_target = std::numeric_limits<long>::min();
     int  cur_type = -1;
     uint64_t cur_roi_ver = 0;
     uint64_t cur_wb_ver = 0;
@@ -1353,7 +1373,10 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
     auto fill_camera_meta = [&]() {
         meta.has_offset = dev.offset_caps.ok;
         meta.offset = cur_offset;
+        meta.has_gain = dev.gain_caps.ok;
         meta.has_temp = temp_ok;
+        meta.has_set_temp = dev.has_cooler && S.cooler_on.load();
+        meta.set_temp = S.target_temp.load();
         meta.temp_c = temp_c;
         meta.has_wb_r = dev.is_color && dev.wb_r_caps.ok;
         meta.has_wb_b = dev.is_color && dev.wb_b_caps.ok;
@@ -1562,11 +1585,16 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             if (t - last_temp_tp >= std::chrono::seconds(2)) {
                 last_temp_tp = t;
                 temp_ok = cam->get_temperature(temp_c);
+                S.sensor_temp.store(temp_c);
+                S.sensor_temp_ok.store(temp_ok);
+                long power = -1;
+                if (!cam->get_cooler_power(power)) power = -1;
+                S.cooler_power.store(power);
             }
         }
 
         long g = S.gain.load(), off = S.offset.load(), ex = S.exposure_us.load();
-        if (ex != cur_exp || g != cur_gain || (dev.offset_caps.ok && off != cur_offset)) {
+        if (ex != cur_exp || (dev.gain_caps.ok && g != cur_gain) || (dev.offset_caps.ok && off != cur_offset)) {
             std::lock_guard<std::mutex> lk(S.probe.m);
             S.probe.clear_locked();
         }
@@ -1577,7 +1605,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             meteor_warmup_left = 15;
             meteor_triggered_edge = false;
         }
-        if (g != cur_gain) {
+        if (dev.gain_caps.ok && g != cur_gain) {
             int ec = 0;
             if (cam->set_gain(g, ec)) {
                 cur_gain = g;
@@ -1599,6 +1627,29 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             } else if (!offset_err_logged) {
                 std::fprintf(stderr, "Set OFFSET(%ld) error %d\n", off, ec);
                 offset_err_logged = true;
+            }
+        }
+
+        // Cooling and anti-dew heater. The target is sent before the cooler starts.
+        if (dev.target_temp_caps.ok) {
+            const long target = S.target_temp.load();
+            if (target != cur_target) {
+                if (!cam->set_target_temp(target)) std::fprintf(stderr, "Set target temperature failed\n");
+                cur_target = target;
+            }
+        }
+        if (dev.has_cooler) {
+            const int on = S.cooler_on.load() ? 1 : 0;
+            if (on != cur_cooler) {
+                if (!cam->set_cooler(on != 0)) std::fprintf(stderr, "Set cooler failed\n");
+                cur_cooler = on;
+            }
+        }
+        if (dev.has_dew_heater) {
+            const int on = S.dew_on.load() ? 1 : 0;
+            if (on != cur_dew) {
+                if (!cam->set_dew_heater(on != 0)) std::fprintf(stderr, "Set dew heater failed\n");
+                cur_dew = on;
             }
         }
 
@@ -1985,6 +2036,10 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         S.wq_cv.notify_one();
     }
     if (meteor_worker_started) meteor_worker.stop();
+    // Never leave the cooler or heater running after the program.
+    if (dev.has_cooler) cam->set_cooler(false);
+    if (dev.has_dew_heater) cam->set_dew_heater(false);
+
     if (running) cam->stop_capture();
 }
 
@@ -2582,6 +2637,7 @@ static void draw_help_overlay(SDL_Renderer* ren, const SDL_Rect& clip_rect, cons
         "  L / S / A      Linear/Stretch/AutoSTF",
         "  Auto WB / RGB  Camera WB gains, Def",
         "  USB / Spd      Bandwidth, speed mode",
+        "  Cool / Dew     Cooler, window heater",
         "",
         "ROI Controls (zoom & pan kept):",
         "  Right Drag     Select new ROI",
@@ -2848,6 +2904,9 @@ static size_t select_camera_entry(const std::vector<CameraEntry>& entries) {
 int main() {
     // Camera SDKs selected at build time (Makefile: SVB=0 / ZWO=0).
     std::vector<std::unique_ptr<ICameraBackend>> backends;
+#ifdef FASTCATCH_FLI
+    backends.push_back(create_fli_backend());
+#endif
 #ifndef FASTCATCH_NO_SVB
     if (platform::camera_library_available("SVBCameraSDK.dll")) {
         backends.push_back(create_svbony_backend());
@@ -2905,6 +2964,7 @@ int main() {
     const bool any_wb_ch_ok = wb_r_ok || wb_g_ok || wb_b_ok;
     const bool auto_wb_enabled = wb_r_ok || wb_b_ok;
     const bool offset_ok = dev.offset_caps.ok;
+    const bool gain_ok = dev.gain_caps.ok;  // CCD cameras have none
 
     fs::path cfg_path = make_camera_cfg_path(dev.model_name, dev.serial_number);
     CameraConfig cfg = load_camera_config(cfg_path);
@@ -2944,6 +3004,14 @@ int main() {
 
     S.gain.store(init_gain);
     S.offset.store(init_offset);
+
+    const bool cooler_ok = dev.has_cooler;
+    const bool target_ok = cooler_ok && dev.target_temp_caps.ok;
+    const bool dew_ok = dev.has_dew_heater;
+    const bool cool_row = cooler_ok || dew_ok;
+    const long init_target = target_ok
+        ? clampl(cfg.cool_target > -1000 ? cfg.cool_target : 0L, dev.target_temp_caps) : 0L;
+    S.target_temp.store(init_target);
 
     const bool usb_bw_ok = dev.usb_bw_caps.ok;
     const bool usb_speed_ok = dev.usb_speed_caps.ok;
@@ -3136,10 +3204,12 @@ int main() {
 
     Slider sl_gain{ {0, 0, 128, 20}, (double)dev.gain_caps.min,
                     (double)std::max<long>(dev.gain_caps.min + 1, dev.gain_caps.max),
-                    (double)init_gain, false, false };
-    TextBox tb_gain{ {0, 0, 56, 20}, std::to_string(init_gain), false, true };
+                    gain_ok ? (double)init_gain : 0.0, false, false };
+    TextBox tb_gain{ {0, 0, 56, 20}, gain_ok ? std::to_string(init_gain) : "n/a", false, gain_ok };
     int offset_label_x = 0, offset_label_y = 0;
     TextBox tb_offset{ {0, 0, 52, 20}, offset_ok ? std::to_string(init_offset) : "n/a", false, offset_ok };
+    TextBox tb_cool{ {0, 0, 44, 20}, target_ok ? std::to_string(init_target) : "-", false, target_ok };
+    SDL_Rect btn_cool{}, btn_dew{};
 
     Slider sl_wb_r{ {0, 0, 215, 20}, (double)dev.wb_r_caps.min,
                     (double)std::max(dev.wb_r_caps.min + 1, dev.wb_r_caps.max), (double)init_wb_r, false, false };
@@ -3220,6 +3290,7 @@ int main() {
     auto save_current_config = [&]() {
         CameraConfig out_cfg;
         out_cfg.gain = S.gain.load();
+        out_cfg.cool_target = target_ok ? S.target_temp.load() : cfg.cool_target;
         out_cfg.usb_bw = usb_bw_ok ? S.usb_bw.load() : -1;
         out_cfg.usb_speed = usb_speed_ok ? S.usb_speed.load() : -1;
         out_cfg.offset = S.offset.load();
@@ -3356,6 +3427,7 @@ int main() {
     };
 
     auto apply_gain = [&](long v) {
+        if (!gain_ok) return;
         v = clampl(v, dev.gain_caps);
         S.gain.store(v);
         sl_gain.val = (double)v;
@@ -3367,6 +3439,11 @@ int main() {
         v = clampl(v, dev.offset_caps);
         S.offset.store(v);
         if (!tb_offset.active) tb_offset.text = std::to_string(v);
+    };
+
+    auto apply_target = [&](long v) {
+        if (!target_ok) return;
+        S.target_temp.store(clampl(v, dev.target_temp_caps));
     };
 
     auto apply_manual_wb = [&](double r, double g, double b) {
@@ -3396,12 +3473,17 @@ int main() {
             if (!tb.text.empty()) {
                 try { apply_gain(std::stol(tb.text)); } catch (...) {}
             }
-            tb.text = std::to_string(S.gain.load());
+            tb.text = gain_ok ? std::to_string(S.gain.load()) : "n/a";
         } else if (&tb == &tb_offset) {
             if (offset_ok && !tb.text.empty()) {
                 try { apply_offset(std::stol(tb.text)); } catch (...) {}
             }
             tb.text = offset_ok ? std::to_string(S.offset.load()) : "n/a";
+        } else if (&tb == &tb_cool) {
+            if (target_ok && !tb.text.empty()) {
+                try { apply_target(std::stol(tb.text)); } catch (...) {}
+            }
+            tb.text = target_ok ? std::to_string(S.target_temp.load()) : "-";
         } else if (&tb == &tb_dir) {
             std::lock_guard<std::mutex> lk(S.cfg_m);
             S.out_dir = tb.text;
@@ -3451,6 +3533,7 @@ int main() {
         if (tb_exp.active)    { tb_exp.active = false; commit_textbox(tb_exp); }
         if (tb_gain.active)   { tb_gain.active = false; commit_textbox(tb_gain); }
         if (tb_offset.active) { tb_offset.active = false; commit_textbox(tb_offset); }
+        if (tb_cool.active)   { tb_cool.active = false; commit_textbox(tb_cool); }
         if (tb_dir.active)    { tb_dir.active = false; commit_textbox(tb_dir); }
         if (tb_prefix.active) { tb_prefix.active = false; commit_textbox(tb_prefix); }
         if (tb_focal.active)  { tb_focal.active = false; commit_textbox(tb_focal); }
@@ -3467,7 +3550,7 @@ int main() {
     };
 
     auto any_textbox_active = [&]() {
-        return tb_exp.active || tb_gain.active || tb_offset.active || tb_dir.active ||
+        return tb_exp.active || tb_gain.active || tb_offset.active || tb_cool.active || tb_dir.active ||
                tb_prefix.active || tb_focal.active || tb_pixel.active || tb_limit.active;
     };
 
@@ -3490,7 +3573,8 @@ int main() {
         const char* prev_lbl = "Preview type";
         int prev_lbl_w = measure_text_width(prev_lbl, 1);
         prev_label_x = std::max(px + 2, btn_prev_a.x + sq - prev_lbl_w);
-        y += 30;
+        const int tight = cool_row ? 1 : 0;  // make room for the cooling row
+        y += 30 - 2 * tight;
 
         const int clip_sq = 24;
         const int clip_gap = 4;
@@ -3498,7 +3582,7 @@ int main() {
         btn_clip_g = { px + 296 - (clip_sq * 3 + clip_gap * 2),                   y, clip_sq, clip_sq };
         btn_clip_r = { px + 296 - (clip_sq * 3 + clip_gap * 2) + clip_sq + clip_gap, y, clip_sq, clip_sq };
         btn_clip_b = { px + 296 - (clip_sq * 3 + clip_gap * 2) + (clip_sq + clip_gap) * 2, y, clip_sq, clip_sq };
-        y += 32;
+        y += 32 - 3 * tight;
 
         y += 15;
         const int gap = 4;
@@ -3530,7 +3614,7 @@ int main() {
         y += 15;
         btn_hi = { px,       y, 144, 23 };
         btn_lo = { px + 152, y, 144, 23 };
-        y += 30;
+        y += 30 - 3 * tight;
 
         wb_header_y = y;
         btn_auto_wb  = { px + 132, y - 2, 92, 20 };
@@ -3541,6 +3625,12 @@ int main() {
         sl_wb_b.track = { px + 22, y, 215, 17 }; y += 21;
         sl_usb_bw.track    = { px + 38,  y, 100, 17 };
         sl_usb_speed.track = { px + 228, y, 46, 17 }; y += 23;
+        if (cool_row) {
+            btn_cool     = { px,       y, 46, 20 };
+            tb_cool.rect = { px + 50,  y, 44, 20 };
+            btn_dew      = { px + 252, y, 44, 20 };
+            y += 23;
+        }
 
         int box_x = px;
         int box_w = 296;
@@ -3609,9 +3699,9 @@ int main() {
         meteor_box = { box_x, m_top, box_w, my - m_top };
 
         int info_end_y = meteor_box.y + meteor_box.h + 56;
-        const int bottom_h = 36;
+        const int bottom_h = cool_row ? 28 : 36;
         const int help_w = 112;
-        int bottom_y = std::max(info_end_y + 8, win_h - bottom_h - 12);
+        int bottom_y = std::max(info_end_y + 8, win_h - bottom_h - (cool_row ? 8 : 12));
         btn_help = { px, bottom_y, help_w, bottom_h };
         btn_exit = { px + box_w - bottom_h, bottom_y, bottom_h, bottom_h };
     };
@@ -3718,6 +3808,7 @@ int main() {
                 TextBox* act = tb_exp.active    ? &tb_exp
                              : tb_gain.active   ? &tb_gain
                              : tb_offset.active ? &tb_offset
+                             : tb_cool.active   ? &tb_cool
                              : tb_dir.active    ? &tb_dir
                              : tb_prefix.active ? &tb_prefix
                              : tb_focal.active  ? &tb_focal
@@ -3727,7 +3818,7 @@ int main() {
                     unsigned char ch = (unsigned char)*p;
                     if (act == &tb_exp || act == &tb_gain) {
                         if (std::isdigit(ch)) act->text.push_back((char)ch);
-                    } else if (act == &tb_offset) {
+                    } else if (act == &tb_offset || act == &tb_cool) {
                         if (std::isdigit(ch) || (ch == '-' && act->text.empty())) act->text.push_back((char)ch);
                     } else if (act == &tb_prefix) {
                         if (std::isalnum(ch) || ch == '_' || ch == '-') act->text.push_back((char)ch);
@@ -3787,6 +3878,7 @@ int main() {
                     if (point_in(mx, my, tb_exp.rect))    { focus_textbox(tb_exp); continue; }
                     if (point_in(mx, my, tb_gain.rect))   { focus_textbox(tb_gain); continue; }
                     if (point_in(mx, my, tb_offset.rect)) { focus_textbox(tb_offset); continue; }
+                    if (cool_row && point_in(mx, my, tb_cool.rect)) { focus_textbox(tb_cool); continue; }
                     if (point_in(mx, my, tb_dir.rect))    { focus_textbox(tb_dir); continue; }
                     if (point_in(mx, my, tb_prefix.rect)) { focus_textbox(tb_prefix); continue; }
                     if (point_in(mx, my, tb_focal.rect))  { focus_textbox(tb_focal); continue; }
@@ -3862,7 +3954,7 @@ int main() {
                         sl_exp.dragging = true;
                         sl_exp.set_from_mouse_x(mx);
                         apply_exposure(quantize_to_range((long)std::llround(sl_exp.val), cur_exp_range), false);
-                    } else if (point_in(mx, my, sl_gain.track)) {
+                    } else if (gain_ok && point_in(mx, my, sl_gain.track)) {
                         sl_gain.dragging = true;
                         sl_gain.set_from_mouse_x(mx);
                         apply_gain((long)std::llround(sl_gain.val));
@@ -3883,6 +3975,10 @@ int main() {
                         sl_wb_b.dragging = true;
                         sl_wb_b.set_from_mouse_x(mx);
                         apply_manual_wb(sl_wb_r.val, sl_wb_g.val, sl_wb_b.val);
+                    } else if (cooler_ok && point_in(mx, my, btn_cool)) {
+                        S.cooler_on.store(!S.cooler_on.load());
+                    } else if (dew_ok && point_in(mx, my, btn_dew)) {
+                        S.dew_on.store(!S.dew_on.load());
                     } else if (usb_bw_ok && point_in(mx, my, sl_usb_bw.track)) {
                         sl_usb_bw.dragging = true;
                         sl_usb_bw.set_from_mouse_x(mx);
@@ -4092,6 +4188,7 @@ int main() {
                     TextBox* act = tb_exp.active    ? &tb_exp
                                  : tb_gain.active   ? &tb_gain
                                  : tb_offset.active ? &tb_offset
+                                 : tb_cool.active   ? &tb_cool
                                  : tb_dir.active    ? &tb_dir
                                  : tb_prefix.active ? &tb_prefix
                                  : tb_focal.active  ? &tb_focal
@@ -4101,8 +4198,9 @@ int main() {
                     else if (e.key.keysym.sym == SDLK_ESCAPE) {
                         act->active = false; SDL_StopTextInput();
                         if (act == &tb_exp) refresh_exp_textbox(S.exposure_us.load());
-                        if (act == &tb_gain) tb_gain.text = std::to_string(S.gain.load());
+                        if (act == &tb_gain) tb_gain.text = gain_ok ? std::to_string(S.gain.load()) : "n/a";
                         if (act == &tb_offset) tb_offset.text = offset_ok ? std::to_string(S.offset.load()) : "n/a";
+                        if (act == &tb_cool) tb_cool.text = target_ok ? std::to_string(S.target_temp.load()) : "-";
                         if (act == &tb_prefix) {
                             std::lock_guard<std::mutex> lk(S.cfg_m);
                             tb_prefix.text = S.file_prefix;
@@ -4403,7 +4501,7 @@ int main() {
         }
         sl_exp.draw(ren); tb_exp.draw(ren);
 
-        sl_gain.draw(ren); tb_gain.draw(ren); tb_offset.draw(ren);
+        sl_gain.draw(ren, gain_ok ? SDL_Color{65, 145, 235, 255} : SDL_Color{60, 66, 74, 255}, gain_ok); tb_gain.draw(ren); tb_offset.draw(ren);
 
         int wt_now = S.want_type.load();
         draw_button(ren, btn_hi, hi_label, wt_now == dev.high_raw_type);
@@ -4446,6 +4544,25 @@ int main() {
             std::snprintf(lbl, sizeof(lbl), usb_speed_ok ? "%.0f" : "-", sl_usb_speed.val);
             draw_text(ren, sl_usb_speed.track.x + sl_usb_speed.track.w + 9, sl_usb_speed.track.y + 1, lbl,
                       usb_speed_ok ? on : off);
+        }
+
+        if (cool_row) {
+            const SDL_Color on{220, 225, 230, 255}, off{105, 114, 126, 255};
+            draw_button(ren, btn_cool, "Cool", S.cooler_on.load(), {45, 95, 155, 255},
+                        {36, 42, 50, 255}, {85, 95, 110, 255}, cooler_ok);
+            tb_cool.draw(ren);
+            char txt[24];
+            const bool t_ok = S.sensor_temp_ok.load();
+            if (t_ok) std::snprintf(txt, sizeof(txt), "%.1fC", S.sensor_temp.load());
+            else std::snprintf(txt, sizeof(txt), "--C");
+            const int ty = centered_text_y(btn_cool);
+            draw_text(ren, btn_cool.x + 100, ty, txt, t_ok ? on : off);
+            const long power = S.cooler_power.load();
+            if (power >= 0) std::snprintf(txt, sizeof(txt), "%ld%%", power);
+            else std::snprintf(txt, sizeof(txt), "--%%");
+            draw_text(ren, btn_cool.x + 178, ty, txt, S.cooler_on.load() ? on : off);
+            draw_button(ren, btn_dew, "Dew", S.dew_on.load(), {45, 95, 155, 255},
+                        {36, 42, 50, 255}, {85, 95, 110, 255}, dew_ok);
         }
 
         int fmt_now = S.rec_format.load();

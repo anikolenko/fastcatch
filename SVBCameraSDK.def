@@ -1,0 +1,19 @@
+LIBRARY SVBCameraSDK.dll
+EXPORTS
+    SVBCloseCamera
+    SVBGetCameraInfo
+    SVBGetCameraProperty
+    SVBGetControlCaps
+    SVBGetControlValue
+    SVBGetDroppedFrames
+    SVBGetNumOfConnectedCameras
+    SVBGetNumOfControls
+    SVBGetSensorPixelSize
+    SVBGetSerialNumber
+    SVBGetVideoData
+    SVBOpenCamera
+    SVBSetControlValue
+    SVBSetOutputImageType
+    SVBSetROIFormat
+    SVBStartVideoCapture
+    SVBStopVideoCapture

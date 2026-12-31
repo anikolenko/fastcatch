@@ -63,6 +63,10 @@ struct CameraDeviceInfo {
     Caps offset_caps{};
     Caps usb_bw_caps{};     // USB bandwidth, percent (ZWO only)
     Caps usb_speed_caps{};  // transfer speed mode
+    bool has_cooler = false;
+    bool has_cooler_power = false;
+    bool has_dew_heater = false;
+    Caps target_temp_caps{};  // deg C
     Caps wb_r_caps{};
     Caps wb_g_caps{};
     Caps wb_b_caps{};
@@ -78,6 +82,10 @@ public:
     virtual void stop_capture() = 0;
     virtual bool set_exposure(long exp_us, int& err_code) = 0;
     virtual bool set_gain(long gain, int& err_code) = 0;
+    virtual bool set_cooler(bool) { return false; }
+    virtual bool set_target_temp(long /*deg C*/) { return false; }
+    virtual bool get_cooler_power(long& /*percent*/) { return false; }
+    virtual bool set_dew_heater(bool) { return false; }
     virtual bool set_usb_bandwidth(long) { return false; }
     virtual bool set_usb_speed(long) { return false; }
     virtual bool set_offset(long offset, int& err_code) {

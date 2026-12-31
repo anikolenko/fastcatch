@@ -16,9 +16,13 @@ endif
 #   make clean && make ZWO=0      (no ZWO SDK)
 SVB       ?= 1
 ZWO       ?= 1
+# FLI cameras (libfli) are off by default: make clean && make FLI=1
+FLI       ?= 0
 ifneq ($(SVB),1)
 ifneq ($(ZWO),1)
-$(error Nothing to build: enable SVB=1 or ZWO=1)
+ifneq ($(FLI),1)
+$(error Nothing to build: enable SVB=1, ZWO=1 or FLI=1)
+endif
 endif
 endif
 
@@ -50,21 +54,42 @@ else
 DEFINES   += -DFASTCATCH_NO_ZWO
 endif
 
+ifeq ($(FLI),1)
+SRCS      += fli_backend.cpp
+DEFINES   += -DFASTCATCH_FLI
+# libfli is built from source: FLI_DIR is the "libfli" folder of indi-3rdparty.
+FLI_DIR   ?= ./libfli
+FLI_C      = libfli.c libfli-camera.c libfli-camera-parport.c libfli-camera-usb.c \
+             libfli-filter-focuser.c libfli-mem.c libfli-raw.c unix/libfli-usb.c \
+             unix/libfli-debug.c unix/libfli-serial.c unix/libfli-sys.c \
+             unix/libusb/libfli-usb-sys.c unix/linux/libfli-parport.c
+FLI_OBJS   = $(addprefix fli_obj/,$(FLI_C:.c=.o))
+FLI_CFLAGS = -O2 -w -D__LIBUSB__ -Ifli_compat -I$(FLI_DIR) -I$(FLI_DIR)/unix \
+             -I$(FLI_DIR)/unix/linux $(shell pkg-config --cflags libusb-1.0)
+INCLUDES  += -I$(FLI_DIR)
+CAM_LIBS  += -lm
+endif
+
 OBJS       = $(SRCS:.cpp=.o)
 # Everything any configuration can produce, for "make clean".
-ALL_OBJS   = fastcatch.o meteor_detector.o platform.o svbony_backend.o zwo_backend.o
+ALL_OBJS   = fastcatch.o meteor_detector.o platform.o svbony_backend.o zwo_backend.o fli_backend.o
 
 .PHONY: all clean
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-	$(CXX) $(CXXFLAGS) $(OBJS) $(CAM_LIBS) $(USB_LIB) $(SDL_LIBS) $(JPEG_LIB) $(LDFLAGS) -o $@
+$(TARGET): $(OBJS) $(FLI_OBJS)
+	$(CXX) $(CXXFLAGS) $(OBJS) $(FLI_OBJS) $(CAM_LIBS) $(USB_LIB) $(SDL_LIBS) $(JPEG_LIB) $(LDFLAGS) -o $@
+
+fli_obj/%.o: $(FLI_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FLI_CFLAGS) -c $< -o $@
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $(DEFINES) $(DEPFLAGS) -c $< -o $@
 
 clean:
 	rm -f $(ALL_OBJS) $(ALL_OBJS:.o=.d) $(TARGET)
+	rm -rf fli_obj
 
 -include $(OBJS:.o=.d)

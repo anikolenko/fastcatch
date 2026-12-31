@@ -193,6 +193,28 @@ public:
         return ec == ASI_SUCCESS;
     }
 
+    bool set_cooler(bool on) override {
+        if (!opened_ || !dev_info_.has_cooler) return false;
+        if (on && has_fan_) ASISetControlValue(cam_id_, ASI_FAN_ON, 1, ASI_FALSE);
+        return ASISetControlValue(cam_id_, ASI_COOLER_ON, on ? 1 : 0, ASI_FALSE) == ASI_SUCCESS;
+    }
+
+    bool set_target_temp(long celsius) override {
+        if (!opened_ || !dev_info_.target_temp_caps.ok) return false;
+        return ASISetControlValue(cam_id_, ASI_TARGET_TEMP, celsius, ASI_FALSE) == ASI_SUCCESS;
+    }
+
+    bool get_cooler_power(long& percent) override {
+        if (!opened_ || !dev_info_.has_cooler_power) return false;
+        ASI_BOOL is_auto = ASI_FALSE;
+        return ASIGetControlValue(cam_id_, ASI_COOLER_POWER_PERC, &percent, &is_auto) == ASI_SUCCESS;
+    }
+
+    bool set_dew_heater(bool on) override {
+        if (!opened_ || !dev_info_.has_dew_heater) return false;
+        return ASISetControlValue(cam_id_, ASI_ANTI_DEW_HEATER, on ? 1 : 0, ASI_FALSE) == ASI_SUCCESS;
+    }
+
     bool set_usb_bandwidth(long value) override {
         const Caps& c = dev_info_.usb_bw_caps;
         if (!opened_ || !c.ok) return false;
@@ -278,6 +300,11 @@ private:
                 case ASI_EXPOSURE: dev_info_.exp_caps = c; break;
                 case ASI_GAIN:     dev_info_.gain_caps = c; break;
                 case ASI_OFFSET:   dev_info_.offset_caps = c; break;
+                case ASI_COOLER_ON:         dev_info_.has_cooler = c.ok; break;
+                case ASI_TARGET_TEMP:       dev_info_.target_temp_caps = c; break;  // whole deg C
+                case ASI_COOLER_POWER_PERC: dev_info_.has_cooler_power = true; break;
+                case ASI_ANTI_DEW_HEATER:   dev_info_.has_dew_heater = c.ok; break;
+                case ASI_FAN_ON:            has_fan_ = c.ok; break;
                 case ASI_BANDWIDTHOVERLOAD: dev_info_.usb_bw_caps = c; break;
                 case ASI_HIGH_SPEED_MODE:   dev_info_.usb_speed_caps = c; break;
                 case ASI_WB_R:     dev_info_.wb_r_caps = c; break;
@@ -287,6 +314,7 @@ private:
         }
     }
 
+    bool has_fan_ = false;
     int cam_id_ = -1;
     int cam_index_ = -1;
     bool opened_ = false;

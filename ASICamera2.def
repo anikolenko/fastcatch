@@ -1,0 +1,18 @@
+LIBRARY ASICamera2.dll
+EXPORTS
+    ASICloseCamera
+    ASIGetCameraProperty
+    ASIGetControlCaps
+    ASIGetControlValue
+    ASIGetDroppedFrames
+    ASIGetID
+    ASIGetNumOfConnectedCameras
+    ASIGetNumOfControls
+    ASIGetVideoData
+    ASIInitCamera
+    ASIOpenCamera
+    ASISetControlValue
+    ASISetROIFormat
+    ASISetStartPos
+    ASIStartVideoCapture
+    ASIStopVideoCapture

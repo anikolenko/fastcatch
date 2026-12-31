@@ -198,6 +198,22 @@ public:
         return ec == SVB_SUCCESS;
     }
 
+    bool set_cooler(bool on) override {
+        if (!opened_ || !dev_info_.has_cooler) return false;
+        return SVBSetControlValue(cam_id_, SVB_COOLER_ENABLE, on ? 1 : 0, SVB_FALSE) == SVB_SUCCESS;
+    }
+
+    bool set_target_temp(long celsius) override {
+        if (!opened_ || !dev_info_.target_temp_caps.ok) return false;
+        return SVBSetControlValue(cam_id_, SVB_TARGET_TEMPERATURE, celsius * 10, SVB_FALSE) == SVB_SUCCESS;
+    }
+
+    bool get_cooler_power(long& percent) override {
+        if (!opened_ || !dev_info_.has_cooler_power) return false;
+        SVB_BOOL is_auto = SVB_FALSE;
+        return SVBGetControlValue(cam_id_, SVB_COOLER_POWER, &percent, &is_auto) == SVB_SUCCESS;
+    }
+
     bool set_usb_speed(long value) override {
         const Caps& c = dev_info_.usb_speed_caps;
         if (!opened_ || !c.ok) return false;
@@ -279,6 +295,12 @@ private:
                 case SVB_EXPOSURE:    dev_info_.exp_caps = c; break;
                 case SVB_GAIN:        dev_info_.gain_caps = c; break;
                 case SVB_BLACK_LEVEL: dev_info_.offset_caps = c; break;
+                case SVB_COOLER_ENABLE: dev_info_.has_cooler = c.ok; break;
+                case SVB_COOLER_POWER:  dev_info_.has_cooler_power = true; break;
+                case SVB_TARGET_TEMPERATURE:  // SDK unit is 0.1 C
+                    c.min /= 10; c.max /= 10; c.def /= 10;
+                    dev_info_.target_temp_caps = c;
+                    break;
                 case SVB_FRAME_SPEED_MODE: dev_info_.usb_speed_caps = c; break;
                 case SVB_WB_R:        dev_info_.wb_r_caps = c; break;
                 case SVB_WB_G:        dev_info_.wb_g_caps = c; break;

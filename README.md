@@ -2,7 +2,7 @@
 
 Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux and Windows (C++17, SDL2), with automatic meteor detection. Target systems: Ubuntu 22.04 x86_64 and Windows 10/11 x64.
 
-Version: **2026.12.23**
+Version: **2026.12.27**
 
 ![FastCatch main window](docs/screenshot.png)
 
@@ -93,6 +93,65 @@ The window title shows: camera model, current resolution, zoom, FPS (camera / sc
 
 `Ctrl` + left drag switches the camera to full frame, so the whole sensor is visible live while the ROI outline is dragged. Releasing returns to ROI capture at the new position. While the camera restarts, the last full frame is shown (or the matching part of it). Moving the ROI stops a recording.
 
+## FLI cameras
+
+MicroLine / ProLine cameras are supported through the open-source `libfli`, which the Makefile builds from source.
+
+**Linux.** In the project folder:
+
+```bash
+sudo apt install libusb-1.0-0-dev pkg-config git
+git clone --depth 1 https://github.com/indilib/indi-3rdparty
+cp -r indi-3rdparty/libfli ./libfli
+sudo cp libfli/99-fli.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+make clean && make FLI=1      # add SVB=0 / ZWO=0 to leave out other SDKs
+```
+
+Reconnect the camera after installing the udev rule.
+
+**Windows 10/11.** Install FLI's 64-bit USB driver (it comes with the FLI software; check that the camera works in FLI Grab). In the MSYS2 UCRT64 shell, in the project folder:
+
+```bash
+pacman -S --needed git
+git clone --depth 1 https://github.com/indilib/indi-3rdparty
+cp -r indi-3rdparty/libfli ./libfli
+make -f Makefile.win clean
+make -f Makefile.win FLI=1          # add SVB=0 / ZWO=0 to leave out other SDKs
+make -f Makefile.win dist FLI=1
+```
+
+`libfli` is linked into `FastCatch.exe`, so no FLI DLL is needed. Close other FLI programs before starting. Environment variables are set like this: `FASTCATCH_FLI_BAYER=RGGB ./FastCatch.exe`. `libfli` is BSD-licensed (`libfli/LICENSE.BSD`).
+
+- These are CCD cameras: frames are taken one at a time, exposure has 1 ms steps, there is no gain, offset or hardware WB. RAW8 is converted in software.
+- **Spd** selects the camera's readout mode (names are printed in the terminal).
+- **Cool** off means a set point of +45 C; there is no separate cooler switch.
+- Color sensor: set `FASTCATCH_FLI_BAYER=RGGB` (or `BGGR`, `GRBG`, `GBRG`). The default is mono.
+- On cameras with a mechanical shutter, it operates for every frame. Avoid running short exposures longer than needed, or try the experimental mode below.
+
+### Experimental: open shutter
+
+```bash
+FASTCATCH_FLI_SHUTTER_OPEN=1 ./FastCatch
+```
+
+The shutter is opened once and frames are taken as "dark" type, so that the camera should not cycle it. It is closed when capture stops normally. **Not tested on real hardware.** If you hear the shutter clicking on every frame or the images are black, quit and run without the variable. Full-frame CCD sensors will show vertical smear on bright objects; interline sensors are much less affected.
+
+## Not tested yet
+
+- FLI cameras with a mechanical shutter, including the open-shutter mode. Testers are welcome, please open an issue.
+- Color FLI cameras (`FASTCATCH_FLI_BAYER`).
+
+## Cooling
+
+The row appears only for cameras with a cooler or heater.
+
+- **Cool** switches the cooler on and off. The field next to it is the target temperature in deg C, limited by the camera. It is followed by the current sensor temperature and the cooler power.
+- **Dew** switches the anti-dew window heater (ZWO models that have it).
+- Cooler and heater are off at start and are switched off on normal exit. If the program is killed (or its console window is closed), they may stay on until the camera loses power.
+- The target is saved as `cool_target`. FITS files get `SET-TEMP` while the cooler is on.
+
+Cooled cameras need their separate power supply for the cooler to work.
+
 ## USB speed
 
 - **USB** (ZWO only): share of the USB bandwidth the camera may use. Higher values give more FPS at short exposures; if frames get dropped (`Skip`) or the image breaks up, lower it.
@@ -173,6 +232,7 @@ WB is stored as `auto_wb`, `wb_hw_r`, `wb_hw_g`, `wb_hw_b`.
 | `avi_writer.h` | AVI writer |
 | `platform.*` | Linux / Windows differences |
 | `Makefile.win`, `*.def`, `fastcatch.rc`, `fastcatch.manifest` | Windows build |
+| `fli_backend.*`, `fli_compat/` | FLI cameras (optional) |
 | `font10x16.h` | Bitmap font |
 | `docs/` | Screenshot |
 | `LICENSE` | MIT License |
