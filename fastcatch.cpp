@@ -12,7 +12,7 @@
 //       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.27"
+#define FASTCATCH_VERSION "2026.12.30"
 
 #include <limits>
 #define SDL_MAIN_HANDLED  // plain main() on Windows too
@@ -26,6 +26,9 @@
 #endif
 #ifdef FASTCATCH_FLI
 #include "fli_backend.h"
+#endif
+#ifdef FASTCATCH_IDS
+#include "ids_backend.h"
 #endif
 #include "font10x16.h"
 #include "meteor_detector.h"
@@ -1062,6 +1065,11 @@ static std::vector<uint8_t> make_tone_lut(int img_type, const RawStretchParams& 
     return lut;
 }
 
+static int64_t steady_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 // Running average of the pixel under the mouse (sensor coordinates).
 struct PixelProbe {
     std::mutex m;
@@ -1086,6 +1094,7 @@ struct Shared {
     std::atomic<long> gain{100};
     std::atomic<long> offset{0};
     std::atomic<long> exposure_us{30000};
+    std::atomic<int64_t> exp_start_ms{0};  // start of the running exposure (approx.), 0 = none
     std::atomic<int>  want_type{CAM_FMT_RAW16};
     std::atomic<bool> quit{false};
     std::atomic<uint64_t> captured{0};
@@ -1558,6 +1567,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
             cur_type = wt;
             cur_wb_ver = 0;  // re-apply hardware WB after a stream restart
             cur_roi_ver = rv;
+            S.exp_start_ms.store(steady_ms());
             cur_roi = next_roi;
             cur_w = (cur_roi.active && cur_roi.w > 0) ? cur_roi.w : MAX_W;
             cur_h = (cur_roi.active && cur_roi.h > 0) ? cur_roi.h : MAX_H;
@@ -1601,6 +1611,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
         if (ex != cur_exp) {
             int ec = 0;
             cam->set_exposure(ex, ec);
+            S.exp_start_ms.store(steady_ms());
             cur_exp = ex;
             meteor_warmup_left = 15;
             meteor_triggered_edge = false;
@@ -1789,6 +1800,7 @@ static void capture_loop(ICameraBackend* cam, const CameraDeviceInfo& dev, Share
 
         int gr = cam->get_frame(buf.data(), (long)sz, waitms, sdk_err);
         if (gr == 1) {
+            S.exp_start_ms.store(steady_ms());  // the next exposure is running now
             int skip = S.roi_drop_frames.load();
             if (skip > 0) {
                 S.roi_drop_frames.store(skip - 1);
@@ -2799,6 +2811,17 @@ struct Slider {
         }
         SDL_RenderFillRect(ren, &knob);
     }
+
+    // Elapsed part of the running exposure, drawn over the track; knob stays on top.
+    void draw_progress(SDL_Renderer* ren, double frac, SDL_Color col) const {
+        const int cy = track.y + track.h / 2;
+        SDL_Rect done{track.x, cy - 3, (int)std::round(std::clamp(frac, 0.0, 1.0) * track.w), 6};
+        SDL_SetRenderDrawColor(ren, col.r, col.g, col.b, 255);
+        SDL_RenderFillRect(ren, &done);
+        SDL_Rect knob{track.x + (int)std::round(to_norm(val) * track.w) - 6, track.y + 3, 12, track.h - 6};
+        SDL_SetRenderDrawColor(ren, 225, 235, 245, 255);
+        SDL_RenderFillRect(ren, &knob);
+    }
 };
 
 static bool point_in(int x, int y, const SDL_Rect& r) {
@@ -2907,6 +2930,9 @@ int main() {
 #ifdef FASTCATCH_FLI
     backends.push_back(create_fli_backend());
 #endif
+#ifdef FASTCATCH_IDS
+    backends.push_back(create_ids_backend());
+#endif
 #ifndef FASTCATCH_NO_SVB
     if (platform::camera_library_available("SVBCameraSDK.dll")) {
         backends.push_back(create_svbony_backend());
@@ -2992,7 +3018,7 @@ int main() {
 
     Shared S;
     S.frame.resize((size_t)MAX_W * MAX_H * 2);
-    long init_gain = clampl(cfg.loaded ? cfg.gain : (dev.gain_caps.def ? dev.gain_caps.def : 100), dev.gain_caps);
+    long init_gain = clampl(cfg.loaded ? cfg.gain : (dev.gain_caps.def ? dev.gain_caps.def : (dev.backend_name == "IDS" ? 0 : 100)), dev.gain_caps);
     long init_offset = offset_ok
         ? clampl((cfg.loaded && cfg.has_offset) ? cfg.offset : dev.offset_caps.def, dev.offset_caps)
         : 0L;
@@ -3009,6 +3035,14 @@ int main() {
     const bool target_ok = cooler_ok && dev.target_temp_caps.ok;
     const bool dew_ok = dev.has_dew_heater;
     const bool cool_row = cooler_ok || dew_ok;
+    // Cameras without a cooler but with a sensor get a temperature-only row.
+    double first_temp = 0.0;
+    const bool temp_row = !cool_row && active_backend->get_temperature(first_temp);
+    if (temp_row) {
+        S.sensor_temp.store(first_temp);
+        S.sensor_temp_ok.store(true);
+    }
+    const bool extra_row = cool_row || temp_row;
     const long init_target = target_ok
         ? clampl(cfg.cool_target > -1000 ? cfg.cool_target : 0L, dev.target_temp_caps) : 0L;
     S.target_temp.store(init_target);
@@ -3210,6 +3244,7 @@ int main() {
     TextBox tb_offset{ {0, 0, 52, 20}, offset_ok ? std::to_string(init_offset) : "n/a", false, offset_ok };
     TextBox tb_cool{ {0, 0, 44, 20}, target_ok ? std::to_string(init_target) : "-", false, target_ok };
     SDL_Rect btn_cool{}, btn_dew{};
+    int temp_row_y = 0;
 
     Slider sl_wb_r{ {0, 0, 215, 20}, (double)dev.wb_r_caps.min,
                     (double)std::max(dev.wb_r_caps.min + 1, dev.wb_r_caps.max), (double)init_wb_r, false, false };
@@ -3573,7 +3608,7 @@ int main() {
         const char* prev_lbl = "Preview type";
         int prev_lbl_w = measure_text_width(prev_lbl, 1);
         prev_label_x = std::max(px + 2, btn_prev_a.x + sq - prev_lbl_w);
-        const int tight = cool_row ? 1 : 0;  // make room for the cooling row
+        const int tight = extra_row ? 1 : 0;  // make room for the cooling/temperature row
         y += 30 - 2 * tight;
 
         const int clip_sq = 24;
@@ -3629,6 +3664,9 @@ int main() {
             btn_cool     = { px,       y, 46, 20 };
             tb_cool.rect = { px + 50,  y, 44, 20 };
             btn_dew      = { px + 252, y, 44, 20 };
+            y += 23;
+        } else if (temp_row) {
+            temp_row_y = y;
             y += 23;
         }
 
@@ -3699,9 +3737,9 @@ int main() {
         meteor_box = { box_x, m_top, box_w, my - m_top };
 
         int info_end_y = meteor_box.y + meteor_box.h + 56;
-        const int bottom_h = cool_row ? 28 : 36;
+        const int bottom_h = extra_row ? 28 : 36;
         const int help_w = 112;
-        int bottom_y = std::max(info_end_y + 8, win_h - bottom_h - (cool_row ? 8 : 12));
+        int bottom_y = std::max(info_end_y + 8, win_h - bottom_h - (extra_row ? 8 : 12));
         btn_help = { px, bottom_y, help_w, bottom_h };
         btn_exit = { px + box_w - bottom_h, bottom_y, bottom_h, bottom_h };
     };
@@ -4500,6 +4538,18 @@ int main() {
             draw_button(ren, btn_exp_range[i], EXP_RANGES[i].btn_label, (int)cur_exp_range == i, {50, 130, 220, 255});
         }
         sl_exp.draw(ren); tb_exp.draw(ren);
+        {
+            // Long exposures: show that the camera is busy. Green while within the
+            // expected time, orange if the frame is overdue.
+            const double exp_ms = (double)S.exposure_us.load() / 1000.0;
+            const int64_t t0 = S.exp_start_ms.load();
+            if (exp_ms >= 1000.0 && t0 > 0) {
+                const double elapsed = (double)(steady_ms() - t0);
+                const bool late = elapsed > exp_ms * 1.3 + 5000.0;  // allows for readout
+                sl_exp.draw_progress(ren, elapsed / exp_ms,
+                                     late ? SDL_Color{225, 140, 40, 255} : SDL_Color{40, 185, 85, 255});
+            }
+        }
 
         sl_gain.draw(ren, gain_ok ? SDL_Color{65, 145, 235, 255} : SDL_Color{60, 66, 74, 255}, gain_ok); tb_gain.draw(ren); tb_offset.draw(ren);
 
@@ -4563,6 +4613,14 @@ int main() {
             draw_text(ren, btn_cool.x + 178, ty, txt, S.cooler_on.load() ? on : off);
             draw_button(ren, btn_dew, "Dew", S.dew_on.load(), {45, 95, 155, 255},
                         {36, 42, 50, 255}, {85, 95, 110, 255}, dew_ok);
+        }
+
+        if (temp_row) {
+            char txt[40];
+            if (S.sensor_temp_ok.load()) std::snprintf(txt, sizeof(txt), "Sensor temp: %.1fC", S.sensor_temp.load());
+            else std::snprintf(txt, sizeof(txt), "Sensor temp: --C");
+            const SDL_Rect row{px, temp_row_y, 296, 20};
+            draw_text(ren, px, centered_text_y(row), txt, SDL_Color{220, 225, 230, 255});
         }
 
         int fmt_now = S.rec_format.load();

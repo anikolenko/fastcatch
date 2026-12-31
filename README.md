@@ -2,7 +2,7 @@
 
 Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux and Windows (C++17, SDL2), with automatic meteor detection. Target systems: Ubuntu 22.04 x86_64 and Windows 10/11 x64.
 
-Version: **2026.12.27**
+Version: **2026.12.30**
 
 ![FastCatch main window](docs/screenshot.png)
 
@@ -85,6 +85,8 @@ On Windows `ASICamera2.dll` and `SVBCameraSDK.dll` are optional at run time: cop
 | Help | `H` or **Help** button |
 | Save config and quit | `Q`, `Esc`, Exit button, window close |
 
+For exposures of 1 s and longer the exposure slider doubles as a progress bar: green fills it as the exposure runs; orange means the frame is overdue (slow download, lost frame or a stalled camera). The timing is approximate.
+
 Exposure ranges: 1-100 us, 1-1000 us, 1-1000 ms, 1-60 s, 1-60 min (limited by the camera).
 
 The window title shows: camera model, current resolution, zoom, FPS (camera / screen / maximum for the current exposure, 1/exposure), sampled mean and max of the RAW frame (always 5 digits), and, with the mouse over the image, the sensor coordinates, the RAW pixel value and its average over all camera frames since the mouse stopped there. The average restarts when the mouse moves or capture settings change. On color cameras a pixel belongs to one Bayer channel.
@@ -141,9 +143,26 @@ The shutter is opened once and frames are taken as "dark" type, so that the came
 - FLI cameras with a mechanical shutter, including the open-shutter mode. Testers are welcome, please open an issue.
 - Color FLI cameras (`FASTCATCH_FLI_BAYER`).
 
+## IDS uEye cameras (Linux)
+
+`UI-` models are supported through the uEye API. Install **IDS Software Suite** 4.96 or newer, check that the camera works in IDS Camera Manager / uEye Demo, then:
+
+```bash
+make clean && make IDS=1      # add SVB=0 / ZWO=0 to leave out other SDKs
+```
+
+If the library is in an unusual place: `make IDS=1 IDS_LIB=/path/libueye_api.so`.
+
+- The uEye USB daemon must be running (`sudo systemctl start ueyeusbdrc`). Close other IDS programs.
+- RAW16 is the 12-bit sensor data shifted left by 4.
+- **Gain** is the camera's master gain (0-100). WB sliders show gain in percent (100 = 1x, 400 = 4x).
+- **USB** is the pixel clock in MHz; raise it for more FPS, lower it if the terminal reports USB transfer errors or `Skip` grows.
+- Exposure is limited by the camera (about 30 s on the UI-3000SE).
+- No cooling; the sensor board temperature goes to `CCD-TEMP` if the camera reports it.
+
 ## Cooling
 
-The row appears only for cameras with a cooler or heater.
+The row appears for cameras with a cooler or heater. Cameras that only have a temperature sensor show the sensor temperature in its place.
 
 - **Cool** switches the cooler on and off. The field next to it is the target temperature in deg C, limited by the camera. It is followed by the current sensor temperature and the cooler power.
 - **Dew** switches the anti-dew window heater (ZWO models that have it).
@@ -233,6 +252,7 @@ WB is stored as `auto_wb`, `wb_hw_r`, `wb_hw_g`, `wb_hw_b`.
 | `platform.*` | Linux / Windows differences |
 | `Makefile.win`, `*.def`, `fastcatch.rc`, `fastcatch.manifest` | Windows build |
 | `fli_backend.*`, `fli_compat/` | FLI cameras (optional) |
+| `ids_backend.*` | IDS uEye cameras (optional) |
 | `font10x16.h` | Bitmap font |
 | `docs/` | Screenshot |
 | `LICENSE` | MIT License |

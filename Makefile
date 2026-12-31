@@ -18,10 +18,14 @@ SVB       ?= 1
 ZWO       ?= 1
 # FLI cameras (libfli) are off by default: make clean && make FLI=1
 FLI       ?= 0
+# IDS uEye cameras, off by default (needs IDS Software Suite): make IDS=1
+IDS       ?= 0
 ifneq ($(SVB),1)
 ifneq ($(ZWO),1)
 ifneq ($(FLI),1)
-$(error Nothing to build: enable SVB=1, ZWO=1 or FLI=1)
+ifneq ($(IDS),1)
+$(error Nothing to build: enable SVB=1, ZWO=1, FLI=1 or IDS=1)
+endif
 endif
 endif
 endif
@@ -70,9 +74,17 @@ INCLUDES  += -I$(FLI_DIR)
 CAM_LIBS  += -lm
 endif
 
+ifeq ($(IDS),1)
+SRCS      += ids_backend.cpp
+DEFINES   += -DFASTCATCH_IDS
+# The Software Suite installs ueye.h and the library system-wide.
+IDS_LIB   ?= $(if $(wildcard /usr/lib/libueye_api64.so),-lueye_api64,-lueye_api)
+CAM_LIBS  += $(IDS_LIB)
+endif
+
 OBJS       = $(SRCS:.cpp=.o)
 # Everything any configuration can produce, for "make clean".
-ALL_OBJS   = fastcatch.o meteor_detector.o platform.o svbony_backend.o zwo_backend.o fli_backend.o
+ALL_OBJS   = fastcatch.o meteor_detector.o platform.o svbony_backend.o zwo_backend.o fli_backend.o ids_backend.o
 
 .PHONY: all clean
 
