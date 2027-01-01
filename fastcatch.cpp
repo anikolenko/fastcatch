@@ -12,7 +12,7 @@
 //       $(sdl2-config --cflags --libs) -lpthread
 //       -Wl,-rpath,'$ORIGIN/SVBCameraSDK/lib/x64'
 
-#define FASTCATCH_VERSION "2026.12.30"
+#define FASTCATCH_VERSION "2026.12.31"
 
 #include <limits>
 #define SDL_MAIN_HANDLED  // plain main() on Windows too
@@ -2931,7 +2931,11 @@ int main() {
     backends.push_back(create_fli_backend());
 #endif
 #ifdef FASTCATCH_IDS
-    backends.push_back(create_ids_backend());
+    if (platform::camera_library_available("ueye_api_64.dll")) {
+        backends.push_back(create_ids_backend());
+    } else {
+        std::fprintf(stderr, "ueye_api_64.dll could not be loaded: IDS cameras are disabled.\n");
+    }
 #endif
 #ifndef FASTCATCH_NO_SVB
     if (platform::camera_library_available("SVBCameraSDK.dll")) {

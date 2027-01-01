@@ -65,6 +65,17 @@ FLI_CFLAGS = -O2 -w -std=gnu11 -fpermissive $(FLI_DEFS) -Ifli_compat -I$(FLI_DIR
 LIBS     += -lsetupapi -lws2_32
 endif
 
+# IDS uEye cameras, off by default: make -f Makefile.win IDS=1
+# Needs IDS Software Suite; only its header is used at build time.
+IDS       ?= 0
+IDS_INC   ?= C:/Program Files/IDS/uEye/Develop/include
+ifeq ($(IDS),1)
+SRCS     += ids_backend.cpp
+DEFINES  += -DFASTCATCH_IDS
+INCLUDES += -I"$(IDS_INC)"
+LIBS     += libueye_api_delay.a
+endif
+
 ifeq ($(MJPEG),1)
 DEFINES  += -DFASTCATCH_MJPEG
 LIBS     += -ljpeg

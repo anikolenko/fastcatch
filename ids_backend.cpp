@@ -4,6 +4,9 @@
 
 #include "ids_backend.h"
 
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX  // ueye.h includes windows.h
+#endif
 #include <ueye.h>
 
 #include <algorithm>

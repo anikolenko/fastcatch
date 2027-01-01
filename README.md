@@ -2,7 +2,7 @@
 
 Live view and video/frame-sequence recorder for Svbony and ZWO astro cameras on Linux and Windows (C++17, SDL2), with automatic meteor detection. Target systems: Ubuntu 22.04 x86_64 and Windows 10/11 x64.
 
-Version: **2026.12.30**
+Version: **2026.12.31**
 
 ![FastCatch main window](docs/screenshot.png)
 
@@ -143,9 +143,11 @@ The shutter is opened once and frames are taken as "dark" type, so that the came
 - FLI cameras with a mechanical shutter, including the open-shutter mode. Testers are welcome, please open an issue.
 - Color FLI cameras (`FASTCATCH_FLI_BAYER`).
 
-## IDS uEye cameras (Linux)
+## IDS uEye cameras
 
-`UI-` models are supported through the uEye API. Install **IDS Software Suite** 4.96 or newer, check that the camera works in IDS Camera Manager / uEye Demo, then:
+`UI-` models are supported through the uEye API. Install **IDS Software Suite** 4.96 or newer, check that the camera works in IDS Camera Manager / uEye Demo.
+
+**Linux:**
 
 ```bash
 make clean && make IDS=1      # add SVB=0 / ZWO=0 to leave out other SDKs
@@ -153,7 +155,17 @@ make clean && make IDS=1      # add SVB=0 / ZWO=0 to leave out other SDKs
 
 If the library is in an unusual place: `make IDS=1 IDS_LIB=/path/libueye_api.so`.
 
-- The uEye USB daemon must be running (`sudo systemctl start ueyeusbdrc`). Close other IDS programs.
+**Windows 10/11** (MSYS2 UCRT64 shell):
+
+```bash
+make -f Makefile.win clean
+make -f Makefile.win IDS=1        # plus FLI=1, SVB=0, ZWO=0 as needed
+make -f Makefile.win dist IDS=1
+```
+
+The header is taken from `C:/Program Files/IDS/uEye/Develop/include`; otherwise pass `IDS_INC=...`. `ueye_api_64.dll` is installed by the Software Suite and is loaded at run time, so it is not copied to `dist`.
+
+- Linux: the uEye USB daemon must be running (`sudo systemctl start ueyeusbdrc`). Close other IDS programs.
 - RAW16 is the 12-bit sensor data shifted left by 4.
 - **Gain** is the camera's master gain (0-100). WB sliders show gain in percent (100 = 1x, 400 = 4x).
 - **USB** is the pixel clock in MHz; raise it for more FPS, lower it if the terminal reports USB transfer errors or `Skip` grows.
